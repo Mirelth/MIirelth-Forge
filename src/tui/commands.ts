@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Config } from './types.ts';
+import type { Config } from '../types.ts';
 
 export interface CommandSpec {
   name: string;
@@ -20,6 +20,11 @@ export const BUILTIN_COMMANDS: CommandSpec[] = [
   { name: 'resume', description: '恢复会话（默认最近一次）', usage: '[id]', source: 'builtin' },
   { name: 'compact', description: '压缩上下文，保留最近消息', usage: '', source: 'builtin' },
   { name: 'cost', description: '查看 token 用量', usage: '', source: 'builtin' },
+  { name: 'allow', description: '查看或新增本会话授权规则', usage: '[工具:模式]', source: 'builtin' },
+  { name: 'deny', description: '撤销本会话的授权规则', usage: '<工具:模式>', source: 'builtin' },
+  { name: 'undo', description: '回到改动前的快照', usage: '[编号]', source: 'builtin' },
+  { name: 'checkpoints', description: '列出本会话的快照', usage: '', source: 'builtin' },
+  { name: 'mcp', description: '查看 MCP 服务器连接状态', usage: '', source: 'builtin' },
   { name: 'model', description: '查看或切换模型', usage: '[名称]', source: 'builtin' },
   { name: 'provider', description: '切换服务商', usage: '<名称>', source: 'builtin' },
   { name: 'config', description: '查看当前配置（脱敏）', usage: '', source: 'builtin' },

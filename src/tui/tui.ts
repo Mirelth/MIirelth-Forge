@@ -8,9 +8,18 @@ import type {
   Config,
   Message,
   Session,
-} from './types.ts';
-import { compactSession, runTurn, type AgentContext } from './agent.ts';
-import { PRESETS, describeConfig, printConfigTemplate, saveConfig } from './config.ts';
+  SubagentActivity,
+} from '../types.ts';
+import { compactSession } from '../agent/compact.ts';
+import { runTurn, type AgentContext } from '../agent/loop.ts';
+import { ApprovalPolicy, parseRule } from '../agent/approval.ts';
+import { SnapshotStore } from '../agent/snapshot.ts';
+import { SubagentPool } from '../agent/subagent.ts';
+import { McpRegistry } from '../tools/mcp/registry.ts';
+import { Screen } from './screen.ts';
+import { renderMarkdown } from './markdown.ts';
+import { configWarning, describeConfig, printConfigTemplate, saveConfig } from '../config/config.ts';
+import { PRESETS } from '../config/presets.ts';
 import {
   createSession,
   latestSession,
@@ -18,20 +27,22 @@ import {
   loadSession,
   makeMessage,
   saveSession,
-} from './session.ts';
-import { executeTool } from './tools.ts';
+} from '../session/session.ts';
+import { executeTool } from '../tools/index.ts';
 import { allCommands, commandListText, isBuiltin, renderPrompt, type CommandSpec } from './commands.ts';
+import { resolveWithin } from '../util/paths.ts';
 import {
   ANSI,
   clamp,
   fit,
+  fitStyled,
+  formatDuration,
   formatNumber,
   paint,
-  resolveWithin,
   stringWidth,
   truncate,
   wrapText,
-} from './util.ts';
+} from '../util/text.ts';
 
 interface ViewLine {
   text: string;
@@ -48,6 +59,7 @@ interface KeyInfo {
 
 interface ConfirmState {
   request: ApprovalRequest;
+  label?: string;
   resolve: (answer: ApprovalAnswer) => void;
 }
 
@@ -73,6 +85,7 @@ export class TUI {
   private readonly initialPrompt: string | undefined;
 
   private started = false;
+  private screen = new Screen();
   private input: string[] = [];
   private cursor = 0;
   private history: string[] = [];
@@ -82,6 +95,13 @@ export class TUI {
   private busy = false;
   private abort: AbortController | null = null;
   private confirmState: ConfirmState | null = null;
+  private approval: ApprovalPolicy;
+  private snapshots: SnapshotStore;
+  private mcp: McpRegistry | null = null;
+  private mcpReady: Promise<void> | null = null;
+  private mcpStatus: string[] = [];
+  private subagents: SubagentActivity[] = [];
+  private expandedSubagent: string | null = null;
   private view: ViewLine[] = [];
   private viewDirty = true;
   private renderTimer: NodeJS.Timeout | null = null;
@@ -96,16 +116,30 @@ export class TUI {
     this.onExit = onExit;
     this.initialPrompt = initialPrompt;
     this.commands = allCommands(cfg);
+    this.approval = new ApprovalPolicy(cfg.approval);
+    this.snapshots = new SnapshotStore(cfg.cwd, cfg.dataDir, session.id);
+    // 后台连接 MCP，不阻塞首帧
+    this.mcpReady = McpRegistry.create(cfg, (text) => {
+      this.mcpStatus.push(text);
+      this.status = text;
+      this.schedule();
+    }).then((registry) => {
+      this.mcp = registry;
+      this.viewDirty = true;
+      this.schedule();
+    });
   }
 
   start(): void {
-    process.stdout.write('\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H');
+    this.screen.start();
     this.started = true;
     readline.emitKeypressEvents(process.stdin);
     if (process.stdin.isTTY) process.stdin.setRawMode(true);
     process.stdin.on('keypress', this.onKey);
     process.stdout.on('resize', this.onResize);
     process.stdin.resume();
+    const warning = configWarning(this.cfg);
+    if (warning) this.pushInfo(warning);
     this.render();
     if (this.initialPrompt) {
       if (this.initialPrompt.startsWith('/')) void this.runSlashCommand(this.initialPrompt);
@@ -114,6 +148,7 @@ export class TUI {
   }
 
   cleanup(): void {
+    void this.mcp?.close();
     if (!this.started) return;
     this.started = false;
     if (this.renderTimer) clearTimeout(this.renderTimer);
@@ -124,11 +159,12 @@ export class TUI {
     } catch {
       // 终端已关闭时忽略
     }
-    process.stdout.write('\x1b[?25h\x1b[?1049l');
+    this.screen.stop();
   }
 
   private onResize = (): void => {
     this.viewDirty = true;
+    this.screen.invalidate();
     this.render();
   };
 
@@ -186,6 +222,29 @@ export class TUI {
   private onKey = (str: string | undefined, rawKey: KeyInfo | undefined): void => {
     const key = rawKey ?? {};
     const name = key.name ?? '';
+    const sequence = key.sequence ?? str ?? '';
+
+    // 括号粘贴：终端把整段粘贴包在 \x1b[200~ ... \x1b[201~ 里，一次性插入，不当成按键
+    if (sequence.startsWith('\x1b[200~')) {
+      const body = sequence.replace(/^\x1b\[200~/, '').replace(/\x1b\[201~$/, '');
+      this.insert(body.replace(/\r\n?/g, '\n'));
+      this.schedule();
+      return;
+    }
+
+    // 鼠标滚轮：SGR 编码 \x1b[<b;x;yM，b=64 上滚、65 下滚
+    const mouse = /^\x1b\[<(\d+);\d+;\d+[Mm]$/.exec(sequence);
+    if (mouse) {
+      const button = Number(mouse[1]);
+      if (button === 64) {
+        this.scroll += 8;
+        this.schedule();
+      } else if (button === 65) {
+        this.scroll = Math.max(0, this.scroll - 8);
+        this.schedule();
+      }
+      return;
+    }
 
     if (this.confirmState) {
       if (key.ctrl && name === 'c') {
@@ -282,6 +341,14 @@ export class TUI {
         this.setInput('');
         this.status = '';
       }
+      this.schedule();
+      return;
+    }
+
+    if (name === 'tab' && this.subagents.length > 0) {
+      const target = [...this.subagents].reverse().find((a) => a.status === 'running') ?? this.subagents.at(-1);
+      if (target) this.expandedSubagent = this.expandedSubagent === target.id ? null : target.id;
+      this.viewDirty = true;
       this.schedule();
       return;
     }
@@ -395,12 +462,28 @@ export class TUI {
     if (this.busy) return;
     this.busy = true;
     this.abort = new AbortController();
+    if (this.mcpReady) await this.mcpReady;
+    const signal = this.abort.signal;
+    const pool = new SubagentPool({
+      cfg: this.cfg,
+      approval: this.approval,
+      snapshots: this.snapshots,
+      signal,
+      emit: (event) => this.onAgentEvent(event),
+      confirm: (request, label) => this.askConfirm(request, label),
+    });
+    this.subagents = [];
+    this.expandedSubagent = null;
     const ctx: AgentContext = {
       cfg: this.cfg,
       session: this.session,
-      signal: this.abort.signal,
+      signal,
       emit: (event) => this.onAgentEvent(event),
       confirm: (request) => this.askConfirm(request),
+      approval: this.approval,
+      snapshots: this.snapshots,
+      subagents: pool,
+      mcp: this.mcp ?? undefined,
       onSave: () => saveSession(this.cfg.dataDir, this.session),
     };
     this.schedule();
@@ -419,13 +502,18 @@ export class TUI {
       this.viewDirty = true;
     } else if (event.type === 'status') {
       this.status = event.text;
+    } else if (event.type === 'subagent') {
+      const index = this.subagents.findIndex((a) => a.id === event.activity.id);
+      if (index >= 0) this.subagents[index] = { ...event.activity };
+      else this.subagents.push({ ...event.activity });
+      this.viewDirty = true;
     }
     this.schedule();
   }
 
-  private askConfirm(request: ApprovalRequest): Promise<ApprovalAnswer> {
+  private askConfirm(request: ApprovalRequest, label?: string): Promise<ApprovalAnswer> {
     return new Promise((resolve) => {
-      this.confirmState = { request, resolve };
+      this.confirmState = { request, label, resolve };
       this.schedule();
     });
   }
@@ -486,6 +574,7 @@ export class TUI {
       case 'clear': {
         saveSession(this.cfg.dataDir, this.session);
         this.session = createSession(this.cfg.cwd);
+        this.snapshots = new SnapshotStore(this.cfg.cwd, this.cfg.dataDir, this.session.id);
         this.viewDirty = true;
         this.pushInfo('已新建会话。');
         return;
@@ -505,6 +594,7 @@ export class TUI {
           return;
         }
         this.session = found;
+        this.snapshots = new SnapshotStore(this.cfg.cwd, this.cfg.dataDir, this.session.id);
         this.viewDirty = true;
         this.pushInfo(`已恢复会话 ${found.id}（${found.messages.length} 条消息）。`);
         return;
@@ -542,6 +632,70 @@ export class TUI {
           `本会话 token 用量：输入 ${this.session.usage.input}，输出 ${this.session.usage.output}，共 ${this.session.usage.input + this.session.usage.output}（以服务端上报为准）。`,
         );
         return;
+      case 'allow': {
+        const input = arg.trim();
+        if (!input) {
+          const rules = this.approval.list();
+          this.pushInfo(
+            rules.length === 0
+              ? '本会话还没有记住任何授权规则。授权时按 a 只会记住当前那一条。'
+              : `本会话已记住的授权规则：\n${rules.map((r) => `  ${r.label}`).join('\n')}`,
+          );
+          return;
+        }
+        const rule = parseRule(input);
+        if (!rule) {
+          this.pushInfo('用法：/allow bash:git status* 或 /allow write:src/**');
+          return;
+        }
+        this.approval.remember(rule);
+        this.pushInfo(`已允许：${rule.label}`);
+        return;
+      }
+      case 'undo': {
+        const target = arg.trim() ? Number(arg.trim()) : undefined;
+        if (target !== undefined && !Number.isFinite(target)) {
+          this.pushInfo('用法：/undo 或 /undo <快照编号>');
+          return;
+        }
+        const message = this.snapshots.restore(target);
+        this.pushInfo(message);
+        this.viewDirty = true;
+        return;
+      }
+      case 'mcp': {
+        const lines = this.mcpStatus.length > 0 ? this.mcpStatus : ['没有配置 MCP 服务器。'];
+        this.pushInfo(
+          `${lines.join('\n')}\n\n配置文件：~/.forge/mcp.json（全局）或 .forge/mcp.json（项目）`,
+        );
+        return;
+      }
+      case 'checkpoints': {
+        const items = this.snapshots.list();
+        this.pushInfo(
+          items.length === 0
+            ? '本会话还没有快照。写文件、改文件或执行非只读命令前会自动建一个。'
+            : `本会话的快照（用 /undo <编号> 回到任意一个）：\n${items
+                .map((s) => `  #${s.id}  ${new Date(s.createdAt).toLocaleTimeString()}  ${s.label || s.kind}`)
+                .join('\n')}`,
+        );
+        return;
+      }
+      case 'deny': {
+        const input = arg.trim();
+        if (!input) {
+          const rules = this.approval.list();
+          this.pushInfo(
+            rules.length === 0
+              ? '本会话还没有记住任何授权规则。'
+              : `用 /deny <规则> 删除其中一条：\n${rules.map((r) => `  ${r.label}`).join('\n')}`,
+          );
+          return;
+        }
+        const rule = parseRule(input);
+        this.pushInfo(rule && this.approval.forget(rule.label) ? `已撤销：${rule.label}` : `没有找到规则：${input}`);
+        return;
+      }
       case 'init': {
         const target = path.join(this.cfg.cwd, 'AGENTS.md');
         if (fs.existsSync(target)) {
@@ -584,6 +738,7 @@ export class TUI {
           session: this.session,
           emit: (e) => this.onAgentEvent(e),
           confirm: async () => 'yes',
+          approval: this.approval,
         };
         try {
           const result = await compactSession(ctx);
@@ -632,32 +787,20 @@ export class TUI {
     lines.push({ text: `◆ forge · ${this.cfg.model}`, style: ANSI.magenta + ANSI.bold });
     let text = message.content;
     if (message.status === 'streaming') text += '▊';
-    let inCode = false;
-    for (const raw of (text || ' ').split('\n')) {
-      if (/^\s*```/.test(raw)) {
-        inCode = !inCode;
-        continue;
-      }
-      let display = raw || ' ';
-      let style = '';
-      if (inCode) {
-        style = ANSI.bgCode + ANSI.white;
-      } else if (/^#{1,6}\s/.test(raw)) {
-        display = raw.replace(/^#{1,6}\s+/, '') + ' ';
-        style = ANSI.bold + ANSI.cyan;
-      } else {
-        display = raw.replace(/^(\s*)[-*]\s+/, '$1• ');
-      }
-      this.addLines(lines, display, cols, style, inCode ? '    ' : '  ');
-    }
+    // 流式过程中可能出现没闭合的围栏，补一个收尾，避免整段按代码块渲染
+    if ((text.match(/```/g) ?? []).length % 2 === 1) text += '\n```';
+    for (const line of renderMarkdown(text || ' ', cols)) lines.push(line);
   }
 
   private renderTool(lines: ViewLine[], message: Message, cols: number): void {
     const status = message.status ?? 'done';
-    const icon = status === 'running' || status === 'pending' ? '◌' : status === 'denied' ? '⊘' : status === 'error' ? '✗' : '✓';
+    const icon =
+      status === 'running' || status === 'pending' ? '◌'
+        : status === 'denied' || status === 'cancelled' || status === 'skipped' ? '⊘'
+          : status === 'error' ? '✗' : '✓';
     const style =
       status === 'error' ? ANSI.red :
-      status === 'denied' ? ANSI.yellow :
+      status === 'denied' || status === 'cancelled' || status === 'skipped' ? ANSI.yellow :
       status === 'running' || status === 'pending' ? ANSI.cyan : ANSI.green;
     const label = `  ${icon} ${message.toolName ?? 'tool'} ${truncate(message.detail ?? '', Math.max(12, cols - 20))}`;
     lines.push({ text: label, style });
@@ -704,19 +847,46 @@ export class TUI {
           break;
       }
     }
+    lines.push(...this.subagentLines(cols));
     return lines;
+  }
+
+  /** 子 agent 折叠成一行，Tab 展开看工具流水 */
+  private subagentLines(cols: number): ViewLine[] {
+    const out: ViewLine[] = [];
+    if (this.subagents.length === 0) return out;
+    out.push({ text: '', style: '' });
+    for (const activity of this.subagents) {
+      const elapsed = formatDuration((activity.finishedAt ?? Date.now()) - activity.startedAt);
+      const icon = activity.status === 'running' ? '▸' : activity.status === 'done' ? '✓' : '✗';
+      const expanded = this.expandedSubagent === activity.id;
+      const style = activity.status === 'error' ? ANSI.red : activity.status === 'running' ? ANSI.cyan : ANSI.green;
+      out.push({
+        text: `  ${icon} 子 agent #${activity.index} · ${activity.toolCount} 个工具 · ${elapsed}   ${expanded ? '[Tab 收起]' : '[Tab 展开]'}`,
+        style,
+      });
+      if (!expanded) continue;
+      for (const line of activity.log.slice(-20)) {
+        out.push({ text: '      ' + truncate(line, Math.max(12, cols - 8)), style: ANSI.gray });
+      }
+      if (activity.status !== 'running' && activity.result) {
+        out.push({ text: '      → ' + truncate(activity.result, Math.max(12, cols - 8)), style: ANSI.gray });
+      }
+    }
+    return out;
   }
 
   private inputViewLines(cols: number): ViewLine[] {
     if (this.confirmState) {
-      const { request } = this.confirmState;
+      const { request, label } = this.confirmState;
+      const who = label ? `${label} ` : '';
       const lines: ViewLine[] = [
-        { text: `  ⚠ 需要授权：${request.name}  ${truncate(request.detail, Math.max(12, cols - 30))}`, style: ANSI.yellow + ANSI.bold },
+        { text: `  ⚠ ${who}需要授权：${request.name}  ${truncate(request.detail, Math.max(12, cols - 30 - who.length))}`, style: ANSI.yellow + ANSI.bold },
       ];
       for (const line of request.preview.split('\n').slice(0, 3)) {
         lines.push({ text: '  │ ' + truncate(line, Math.max(12, cols - 8)), style: ANSI.gray });
       }
-      lines.push({ text: '  允许执行？ y 是 / n 否 / a 本会话始终允许 / Esc 拒绝', style: ANSI.yellow });
+      lines.push({ text: `  y 允许 / n 拒绝 / a 本会话允许 ${request.rule} / Esc 拒绝`, style: ANSI.yellow });
       return lines;
     }
     if (this.busy) {
@@ -760,20 +930,18 @@ export class TUI {
     const visible = this.view.slice(start, start + bodyHeight);
 
     const lines: string[] = [];
-    lines.push(paint(fit(this.headerLine(cols), cols), ANSI.bgHeader + ANSI.white + ANSI.bold));
-    lines.push(paint(fit('─'.repeat(cols), cols), ANSI.gray));
+    const full = (text: string, style = ''): string =>
+      style ? paint(fitStyled(text, cols), style) : fitStyled(text, cols);
+    lines.push(full(this.headerLine(cols), ANSI.bgHeader + ANSI.white + ANSI.bold));
+    lines.push(full('─'.repeat(cols), ANSI.gray));
     for (let i = 0; i < bodyHeight; i++) {
       const line = visible[i];
-      lines.push(line ? (line.style ? paint(fit(line.text, cols), line.style) : fit(line.text, cols)) : fit('', cols));
+      lines.push(line ? full(line.text, line.style) : full(''));
     }
-    lines.push(paint(fit('─'.repeat(cols), cols), ANSI.gray));
-    for (const line of menuLines) {
-      lines.push(line.style ? paint(fit(line.text, cols), line.style) : fit(line.text, cols));
-    }
-    for (const line of shownInput) {
-      lines.push(line.style ? paint(fit(line.text, cols), line.style) : fit(line.text, cols));
-    }
-    lines.push(paint(fit(this.footerLine(cols), cols), ANSI.bgInput + ANSI.gray));
-    process.stdout.write('\x1b[H' + lines.join('\n') + '\x1b[J');
+    lines.push(full('─'.repeat(cols), ANSI.gray));
+    for (const line of menuLines) lines.push(full(line.text, line.style));
+    for (const line of shownInput) lines.push(full(line.text, line.style));
+    lines.push(full(this.footerLine(cols), ANSI.bgInput + ANSI.gray));
+    this.screen.draw(lines);
   }
 }
