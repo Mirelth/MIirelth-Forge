@@ -1,6 +1,6 @@
 export type Role = 'system' | 'user' | 'assistant' | 'tool' | 'info';
 
-export type MessageStatus = 'streaming' | 'pending' | 'running' | 'done' | 'error' | 'denied';
+export type MessageStatus = 'streaming' | 'pending' | 'running' | 'done' | 'error' | 'denied' | 'cancelled' | 'skipped';
 
 export interface ToolCall {
   id: string;
@@ -36,10 +36,16 @@ export interface Session {
   updatedAt: number;
   messages: Message[];
   usage: Usage;
+  /** 上一轮回答被长度上限截断时留下的提示，下一次请求的 system 里追加一次后清空 */
+  pendingNote?: string;
 }
+
+/** 协议族：决定用哪个适配器说话，与 provider 品牌解耦 */
+export type LlmProtocol = 'openai' | 'anthropic' | 'gemini' | 'mock';
 
 export interface Config {
   provider: string;
+  protocol: LlmProtocol;
   baseURL: string;
   apiKey: string;
   model: string;
@@ -61,6 +67,8 @@ export interface ToolDefinition {
 export interface ToolResult {
   ok: boolean;
   output: string;
+  /** 被用户取消（而不是出错），UI 用不同图标 */
+  cancelled?: boolean;
 }
 
 export type StreamEvent =
@@ -77,6 +85,22 @@ export interface ApprovalRequest {
   name: string;
   detail: string;
   preview: string;
+  /** 按 a 之后会被记住的规则，例如 `bash:git status*` */
+  rule: string;
+}
+
+export interface SubagentActivity {
+  id: string;
+  /** 展示用的序号 */
+  index: number;
+  task: string;
+  status: 'running' | 'done' | 'error';
+  toolCount: number;
+  startedAt: number;
+  finishedAt?: number;
+  /** 展开时显示的工具调用摘要 */
+  log: string[];
+  result?: string;
 }
 
 export type AgentEvent =
@@ -86,4 +110,5 @@ export type AgentEvent =
   | { type: 'status'; text: string }
   | { type: 'usage'; usage: Usage }
   | { type: 'error'; text: string }
+  | { type: 'subagent'; activity: SubagentActivity }
   | { type: 'done' };

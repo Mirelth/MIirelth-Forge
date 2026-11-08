@@ -1,5 +1,3 @@
-import path from 'node:path';
-
 export const ESC = '\x1b';
 
 export const ANSI = {
@@ -132,27 +130,6 @@ export function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
-/** 把用户给出的路径限制在工作目录内，拒绝 ../ 与绝对路径逃逸 */
-export function resolveWithin(cwd: string, target: string): string {
-  const abs = path.resolve(cwd, target);
-  const rel = path.relative(cwd, abs);
-  if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
-    throw new Error(`路径超出工作目录，已拒绝：${target}`);
-  }
-  return abs;
-}
-
-export function relativeDisplay(cwd: string, abs: string): string {
-  const rel = path.relative(cwd, abs);
-  return rel === '' ? '.' : rel;
-}
-
-export function isBinary(buf: Buffer): boolean {
-  const sample = buf.subarray(0, 8192);
-  for (const byte of sample) if (byte === 0) return true;
-  return false;
-}
-
 export function shorten(text: string, max = 200): string {
   const oneLine = text.replace(/\s+/g, ' ').trim();
   return oneLine.length > max ? oneLine.slice(0, max) + '…' : oneLine;
@@ -167,4 +144,87 @@ export function truncateOutput(text: string, maxChars = 30_000): string {
   const head = text.slice(0, Math.floor(maxChars * 0.7));
   const tail = text.slice(-Math.floor(maxChars * 0.2));
   return `${head}\n\n… 输出已截断（共 ${text.length} 字符，省略 ${text.length - head.length - tail.length} 字符）…\n\n${tail}`;
+}
+
+/** 一段带样式的文本；样式是 SGR 前缀，渲染时用 paint 包住 */
+export interface Segment {
+  text: string;
+  style: string;
+}
+
+export function segmentsToAnsi(segments: Segment[]): string {
+  return segments.map((seg) => (seg.style ? paint(seg.text, seg.style) : seg.text)).join('');
+}
+
+/**
+ * 按显示宽度折行，保留样式：跨行时每行自带完整样式前缀，
+ * 不会出现「样式串到下一行」或「ANSI 序列被从中间劈开」。
+ */
+export function wrapSegments(segments: Segment[], width: number): string[] {
+  const max = Math.max(1, width);
+  const lines: string[] = [];
+  let runs: Segment[] = [];
+  let used = 0;
+
+  const flush = (): void => {
+    lines.push(segmentsToAnsi(runs));
+    runs = [];
+    used = 0;
+  };
+  const append = (ch: string, style: string): void => {
+    const last = runs[runs.length - 1];
+    if (last && last.style === style) last.text += ch;
+    else runs.push({ text: ch, style });
+  };
+
+  for (const seg of segments) {
+    if (!seg.text) continue;
+    for (const ch of seg.text) {
+      if (ch === '\n') {
+        flush();
+        continue;
+      }
+      const w = charWidth(ch.codePointAt(0) ?? 0);
+      if (used + w > max && used > 0) flush();
+      append(ch, seg.style);
+      used += w;
+    }
+  }
+  flush();
+  return lines.length > 0 ? lines : [''];
+}
+
+/**
+ * 截断或补齐到指定显示宽度，**保留内联 ANSI 样式**。
+ * fit() 会剥掉样式，只适合单色行；正文（Markdown / 代码高亮）必须用这个。
+ */
+export function fitStyled(text: string, width: number, ellipsis = ''): string {
+  const max = Math.max(0, width);
+  const total = stringWidth(text);
+  const suffix = text.includes(ESC) ? ANSI.reset : '';
+  if (total <= max) return text + suffix + ' '.repeat(max - total);
+
+  const ellipsisWidth = stringWidth(ellipsis);
+  const limit = Math.max(0, max - ellipsisWidth);
+  let out = '';
+  let used = 0;
+  let i = 0;
+  while (i < text.length && used < limit) {
+    if (text[i] === ESC) {
+      const match = /^\x1b\[[0-9;]*[A-Za-z]/.exec(text.slice(i));
+      if (match) {
+        out += match[0];
+        i += match[0].length;
+        continue;
+      }
+    }
+    const code = text.codePointAt(i) ?? 0;
+    const ch = String.fromCodePoint(code);
+    const w = charWidth(code);
+    if (used + w > limit) break;
+    out += ch;
+    used += w;
+    i += ch.length;
+  }
+  return out + ANSI.reset + ellipsis + ' '.repeat(Math.max(0, max - used - ellipsisWidth));
 }

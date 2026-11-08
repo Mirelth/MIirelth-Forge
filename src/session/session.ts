@@ -1,8 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import type { Message, Session } from './types.ts';
-import { generateId } from './util.ts';
+import type { Message, Session } from '../types.ts';
+import { generateId } from '../util/text.ts';
+
+let tmpCounter = 0;
 
 function sessionDir(dataDir: string): string {
   return path.join(dataDir, 'sessions');
@@ -30,7 +32,8 @@ export function saveSession(dataDir: string, session: Session): void {
   fs.mkdirSync(dir, { recursive: true });
   session.updatedAt = Date.now();
   const target = sessionFile(dataDir, session.id);
-  const tmp = target + '.tmp';
+  // 并发保存（并行工具 / 子 agent）时共用一个 .tmp 会互相截断，所以临时名带序号
+  const tmp = `${target}.${process.pid}.${tmpCounter++}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(session, null, 2), { mode: 0o600 });
   fs.renameSync(tmp, target);
 }

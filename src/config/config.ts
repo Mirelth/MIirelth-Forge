@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import type { Config, ApprovalMode } from './types.ts';
+import type { Config, ApprovalMode } from '../types.ts';
+import { PRESETS } from './presets.ts';
 
 export interface ConfigOverrides {
   provider?: string;
@@ -14,20 +15,6 @@ export interface ConfigOverrides {
   maxSteps?: number;
   yes?: boolean;
 }
-
-interface Preset {
-  baseURL: string;
-  model: string;
-  keyEnv?: string;
-}
-
-export const PRESETS: Record<string, Preset> = {
-  openai: { baseURL: 'https://api.openai.com/v1', model: 'gpt-4o-mini', keyEnv: 'OPENAI_API_KEY' },
-  deepseek: { baseURL: 'https://api.deepseek.com/v1', model: 'deepseek-chat', keyEnv: 'DEEPSEEK_API_KEY' },
-  moonshot: { baseURL: 'https://api.moonshot.cn/v1', model: 'kimi-k2-0711-preview', keyEnv: 'MOONSHOT_API_KEY' },
-  ollama: { baseURL: 'http://localhost:11434/v1', model: 'qwen2.5-coder:7b' },
-  mock: { baseURL: '', model: 'mock-1' },
-};
 
 interface ConfigFile {
   provider?: string;
@@ -76,12 +63,14 @@ export function loadConfig(overrides: ConfigOverrides = {}): Config {
   const approval: ApprovalMode = overrides.yes
     ? 'never'
     : overrides.approval ?? file.approval ?? 'writes';
+  const protocol = provider === 'mock' ? 'mock' : preset.protocol;
   return {
     provider,
+    protocol,
     baseURL,
     apiKey,
     model,
-    maxSteps: overrides.maxSteps ?? file.maxSteps ?? 24,
+    maxSteps: overrides.maxSteps ?? file.maxSteps ?? 32,
     approval,
     systemPromptExtra: file.systemPrompt ?? '',
     dataDir,
@@ -89,8 +78,20 @@ export function loadConfig(overrides: ConfigOverrides = {}): Config {
   };
 }
 
+/**
+ * 明显配不上就跑不起来的情况，在开场就说清楚，
+ * 而不是等第一次请求抛一个 `fetch failed`。
+ */
+export function configWarning(cfg: Config): string | null {
+  if (cfg.protocol === 'mock' || cfg.apiKey) return null;
+  const local = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)([:/]|$)/i.test(cfg.baseURL);
+  if (local) return null;
+  return `没有检测到 API key。请设置 FORGE_API_KEY（或 ${cfg.provider} 对应的环境变量），或用 --provider mock 离线体验。`;
+}
+
 export function describeConfig(cfg: Config): string {
-  return `${cfg.provider} / ${cfg.model}${cfg.apiKey ? '' : ' (未设置 API key)'}`;
+  const protocol = cfg.protocol === 'openai' ? '' : ` [${cfg.protocol}]`;
+  return `${cfg.provider}${protocol} / ${cfg.model}${cfg.apiKey ? '' : ' (未设置 API key)'}`;
 }
 
 export function printConfigTemplate(): string {
@@ -100,7 +101,7 @@ export function printConfigTemplate(): string {
       baseURL: 'https://api.openai.com/v1',
       model: 'gpt-4o-mini',
       approval: 'writes',
-      maxSteps: 24,
+      maxSteps: 32,
       systemPrompt: '',
     },
     null,
