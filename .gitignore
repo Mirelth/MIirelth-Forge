@@ -1,4 +1,5 @@
 node_modules/
+dist/
 .forge/
 *.log
 forge-selftest.txt
