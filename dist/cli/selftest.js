@@ -1,0 +1,677 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import { fileURLToPath } from 'node:url';
+import { execFileSync } from 'node:child_process';
+import path from 'node:path';
+import os from 'node:os';
+import { configWarning, loadConfig } from "../config/config.js";
+import { createSession, loadSession, makeMessage, saveSession } from "../session/session.js";
+import { batchToolCalls, isTruncated, runTurn } from "../agent/loop.js";
+import { ApprovalPolicy, parseRule, ruleFor } from "../agent/approval.js";
+import { SnapshotStore, shouldSnapshot } from "../agent/snapshot.js";
+import { SubagentPool } from "../agent/subagent.js";
+import { RepeatGuard, fingerprint } from "../agent/repeat.js";
+import { streamChat } from "../llm/index.js";
+import { isRetryable, parseRetryAfter, withRetry } from "../llm/retry.js";
+import { TOOL_DEFINITIONS, lockKeysFor } from "../tools/index.js";
+import { GLOBAL_LOCK, withPathLocks } from "../tools/locks.js";
+import { runCommand } from "../tools/shell.js";
+import { buildSystemPrompt } from "../prompt.js";
+import { McpRegistry } from "../tools/mcp/registry.js";
+import { htmlToText, isBlockedHost, webFetchTool } from "../tools/web.js";
+import { renderMarkdown } from "../tui/markdown.js";
+import { highlight } from "../tui/highlight.js";
+import { frameDiff } from "../tui/screen.js";
+import { checkBudget, contextBudget, estimateTokens } from "../agent/tokens.js";
+import { compactSession } from "../agent/compact.js";
+import { executeTool } from "../tools/index.js";
+import { BUILTIN_COMMANDS, allCommands, loadCustomCommands, renderPrompt } from "../tui/commands.js";
+import { resolveWithin } from "../util/paths.js";
+import { fitStyled, stringWidth, stripAnsi, wrapSegments, wrapText } from "../util/text.js";
+export async function selftest() {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-selftest-'));
+    const checks = [];
+    const check = (name, ok, detail = '') => { checks.push({ name, ok, detail }); };
+    try {
+        check('CJK 显示宽度', stringWidth('中文abc') === 7, `stringWidth('中文abc')=${stringWidth('中文abc')}`);
+        check('按宽度折行', wrapText('中文abc', 4).length === 2, JSON.stringify(wrapText('中文abc', 4)));
+        let blocked = false;
+        try {
+            resolveWithin(tmp, '../escape');
+        }
+        catch {
+            blocked = true;
+        }
+        check('路径沙箱阻止越界', blocked);
+        fs.writeFileSync(path.join(tmp, 'package.json'), '{"name":"demo"}\n');
+        const cfg = loadConfig({ provider: 'mock', dataDir: path.join(tmp, 'home'), cwd: tmp, yes: true });
+        fs.mkdirSync(path.join(tmp, 'home', 'commands'), { recursive: true });
+        fs.writeFileSync(path.join(tmp, 'home', 'commands', 'review.md'), '> 全局审查\n全局模板 $ARGUMENTS\n');
+        fs.mkdirSync(path.join(tmp, '.forge', 'commands'), { recursive: true });
+        fs.writeFileSync(path.join(tmp, '.forge', 'commands', 'review.md'), '> 项目审查\n项目模板 $ARGUMENTS\n');
+        fs.writeFileSync(path.join(tmp, '.forge', 'commands', 'notes.md'), '> 记录\n记录：$ARGUMENTS\n');
+        const customs = loadCustomCommands(cfg);
+        const review = customs.find((c) => c.name === 'review');
+        check('自定义 / 命令加载与项目级覆盖', customs.length === 2 && review?.source === 'project' && review?.description === '项目审查', JSON.stringify(customs.map((c) => `${c.name}:${c.description}`)));
+        const rendered = renderPrompt(review?.prompt ?? '', 'src/agent.ts');
+        check('自定义命令参数替换', rendered.includes('src/agent.ts') && !rendered.includes('$ARGUMENTS'), rendered);
+        const all = allCommands(cfg);
+        check('命令注册表合并', all.length === BUILTIN_COMMANDS.length + 2, `共 ${all.length} 个`);
+        check('内置命令数量', BUILTIN_COMMANDS.length >= 15, `${BUILTIN_COMMANDS.length} 个`);
+        const gitRule = ruleFor('bash', { command: 'git status --short' });
+        check('授权规则：bash 取首词+子命令', gitRule.label === 'bash:git status*', gitRule.label);
+        const lsRule = ruleFor('bash', { command: 'ls   -la' });
+        check('授权规则：选项退化为首词', lsRule.label === 'bash:ls*', lsRule.label);
+        const writeRule = ruleFor('write_file', { path: 'src/agent/loop.ts' });
+        check('授权规则：写类按目录', writeRule.label === 'write:src/agent/**', writeRule.label);
+        const policy = new ApprovalPolicy('writes');
+        check('授权：未记住时需询问', policy.needs('bash', { command: 'git status' }, false));
+        policy.remember(gitRule);
+        check('授权：记住后同类命令放行', !policy.needs('bash', { command: 'git status -s' }, false));
+        check('授权：对 bash 按 a 不放行写文件', policy.needs('write_file', { path: 'src/a.ts' }, false));
+        check('授权：对 bash 按 a 不放行其它命令', policy.needs('bash', { command: 'rm -rf build' }, false));
+        check('授权：只读工具从不询问', !policy.needs('read_file', { path: 'a.ts' }, true));
+        check('授权：never 模式全放行', !new ApprovalPolicy('never').needs('bash', { command: 'rm -rf /' }, false));
+        check('授权：/deny 能撤销规则', policy.forget(gitRule.label) && policy.needs('bash', { command: 'git status' }, false));
+        const manual = parseRule('write:src/**');
+        check('授权：/allow 解析工具前缀', manual?.tool === 'write' && manual?.pattern === 'src/**', JSON.stringify(manual));
+        check('快照：只读命令不建快照', !shouldSnapshot('bash', { command: 'ls -la' }) && !shouldSnapshot('bash', { command: 'git status' }));
+        check('快照：写类工具与非只读命令建快照', shouldSnapshot('write_file', { path: 'a.txt' }) && shouldSnapshot('bash', { command: 'rm -rf build' }) && shouldSnapshot('bash', { command: 'git commit -m x' }));
+        const repo = path.join(tmp, 'repo');
+        fs.mkdirSync(repo, { recursive: true });
+        fs.writeFileSync(path.join(repo, 'a.txt'), 'a\n');
+        fs.writeFileSync(path.join(repo, 'b.txt'), 'b\n');
+        const gitIn = (args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+        gitIn(['init', '-q', '.']);
+        gitIn(['add', '-A']);
+        gitIn(['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'init']);
+        const store = new SnapshotStore(repo, path.join(tmp, 'home-snap'), 'sess-git');
+        const snap = store.create('write_file a.txt');
+        fs.writeFileSync(path.join(repo, 'a.txt'), 'BROKEN\n');
+        fs.rmSync(path.join(repo, 'b.txt'));
+        fs.writeFileSync(path.join(repo, 'c.txt'), 'new\n');
+        const undoMsg = store.restore();
+        check('快照：git 仓库恢复被改与被删的文件', fs.readFileSync(path.join(repo, 'a.txt'), 'utf8') === 'a\n' && fs.existsSync(path.join(repo, 'b.txt')), undoMsg);
+        check('快照：清掉快照之后新增的文件', !fs.existsSync(path.join(repo, 'c.txt')), undoMsg);
+        check('快照：git log 不被污染', gitIn(['log', '--oneline']).trim().split('\n').length === 1);
+        check('快照：影子 ref 存在于 refs/forge', gitIn(['for-each-ref', 'refs/forge']).includes(`refs/forge/checkpoints/${snap?.id}`));
+        check('快照：恢复后工作区与索引一致', gitIn(['status', '--porcelain']).trim() === '');
+        check('快照：列表能读出编号与标签', store.list().some((e) => e.id === snap?.id && e.label.includes('a.txt')));
+        const plain = path.join(tmp, 'plain');
+        fs.mkdirSync(plain, { recursive: true });
+        fs.writeFileSync(path.join(plain, 'x.txt'), 'x\n');
+        fs.writeFileSync(path.join(plain, 'y.txt'), 'y\n');
+        const store2 = new SnapshotStore(plain, path.join(tmp, 'home-snap'), 'sess-copy');
+        store2.create('write_file x.txt');
+        fs.writeFileSync(path.join(plain, 'x.txt'), 'BROKEN\n');
+        fs.rmSync(path.join(plain, 'y.txt'));
+        fs.writeFileSync(path.join(plain, 'z.txt'), 'new\n');
+        const copyMsg = store2.restore();
+        check('快照：非 git 目录降级为文件拷贝', fs.readFileSync(path.join(plain, 'x.txt'), 'utf8') === 'x\n'
+            && fs.existsSync(path.join(plain, 'y.txt'))
+            && !fs.existsSync(path.join(plain, 'z.txt')), copyMsg);
+        const serveSse = async (chunks) => {
+            let captured = '';
+            const server = http.createServer((req, res) => {
+                let body = '';
+                req.on('data', (b) => { body += b.toString(); });
+                req.on('end', () => {
+                    captured = body;
+                    res.writeHead(200, { 'content-type': 'text/event-stream' });
+                    for (const chunk of chunks)
+                        res.write(`data: ${chunk}\n\n`);
+                    res.end();
+                });
+            });
+            await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+            const port = server.address().port;
+            return {
+                url: `http://127.0.0.1:${port}`,
+                close: () => new Promise((resolve) => server.close(() => resolve())),
+                body: () => captured,
+            };
+        };
+        const collect = async (cfg) => {
+            let text = '';
+            const calls = [];
+            let usage = null;
+            for await (const ev of streamChat({
+                cfg,
+                systemPrompt: 'sys',
+                messages: [makeMessage('user', 'hi')],
+                tools: TOOL_DEFINITIONS,
+            })) {
+                if (ev.type === 'text')
+                    text += ev.delta;
+                else if (ev.type === 'tool_call')
+                    calls.push({ name: ev.call.name, args: ev.call.args });
+                else if (ev.type === 'usage')
+                    usage = ev.usage;
+            }
+            return { text, calls, usage };
+        };
+        const protocolCfg = (provider, baseURL) => loadConfig({ provider, baseURL, apiKey: 'test-key', dataDir: path.join(tmp, 'home-proto'), cwd: tmp });
+        const openaiSrv = await serveSse([
+            JSON.stringify({ choices: [{ delta: { content: '你好' } }] }),
+            JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'c1', function: { name: 'read_file', arguments: '{"path":' } }] } }] }),
+            JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '"a.txt"}' } }] } }] }),
+            JSON.stringify({ choices: [{ finish_reason: 'tool_calls' }], usage: { prompt_tokens: 7, completion_tokens: 3 } }),
+            '[DONE]',
+        ]);
+        const openaiOut = await collect(protocolCfg('openai', openaiSrv.url));
+        await openaiSrv.close();
+        check('协议：OpenAI 兼容流式拼装', openaiOut.text === '你好' && openaiOut.calls[0]?.name === 'read_file'
+            && openaiOut.calls[0]?.args.path === 'a.txt' && openaiOut.usage?.input === 7, JSON.stringify(openaiOut));
+        const anthropicSrv = await serveSse([
+            JSON.stringify({ type: 'message_start', message: { usage: { input_tokens: 11, output_tokens: 0 } } }),
+            JSON.stringify({ type: 'content_block_start', content_block: { type: 'text' } }),
+            JSON.stringify({ type: 'content_block_delta', delta: { type: 'text_delta', text: '看' } }),
+            JSON.stringify({ type: 'content_block_stop' }),
+            JSON.stringify({ type: 'content_block_start', content_block: { type: 'tool_use', id: 'tu_1', name: 'read_file' } }),
+            JSON.stringify({ type: 'content_block_delta', delta: { type: 'input_json_delta', partial_json: '{"path":"a.txt"}' } }),
+            JSON.stringify({ type: 'content_block_stop' }),
+            JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 5 } }),
+        ]);
+        const anthropicOut = await collect(protocolCfg('anthropic', anthropicSrv.url));
+        const anthropicBody = anthropicSrv.body();
+        await anthropicSrv.close();
+        check('协议：Anthropic 流式拼装', anthropicOut.text === '看' && anthropicOut.calls[0]?.name === 'read_file'
+            && anthropicOut.calls[0]?.args.path === 'a.txt' && anthropicOut.usage?.input === 11, JSON.stringify(anthropicOut));
+        check('协议：Anthropic 请求带 cache_control 与 input_schema', anthropicBody.includes('"cache_control":{"type":"ephemeral"}') && anthropicBody.includes('"input_schema"'), anthropicBody.slice(0, 200));
+        const geminiSrv = await serveSse([
+            JSON.stringify({ candidates: [{ content: { parts: [{ text: '看' }] } }] }),
+            JSON.stringify({ candidates: [{ content: { parts: [{ functionCall: { name: 'read_file', args: { path: 'a.txt' } } }] }, finishReason: 'STOP' }] }),
+            JSON.stringify({ usageMetadata: { promptTokenCount: 9, candidatesTokenCount: 4 } }),
+        ]);
+        const geminiOut = await collect(protocolCfg('gemini', geminiSrv.url));
+        await geminiSrv.close();
+        check('协议：Gemini 流式拼装', geminiOut.text === '看' && geminiOut.calls[0]?.name === 'read_file'
+            && geminiOut.calls[0]?.args.path === 'a.txt' && geminiOut.usage?.input === 9, JSON.stringify(geminiOut));
+        // ---- 重试 ----
+        const retryDelays = [];
+        let retryCalls = 0;
+        const flaky = await withRetry(async () => {
+            retryCalls++;
+            if (retryCalls < 3)
+                throw Object.assign(new Error('429'), { status: 429 });
+            return 'ok';
+        }, { sleepFn: async (ms) => { retryDelays.push(ms); }, baseDelayMs: 500 });
+        check('重试：429 退避后成功', flaky === 'ok' && retryCalls === 3, `${retryCalls} 次`);
+        check('重试：退避按指数增长', retryDelays.length === 2 && retryDelays[0] >= 500 && retryDelays[1] >= 1000, JSON.stringify(retryDelays));
+        let authCalls = 0;
+        let authStatus;
+        try {
+            await withRetry(async () => {
+                authCalls++;
+                throw Object.assign(new Error('401'), { status: 401 });
+            }, { sleepFn: async () => { } });
+        }
+        catch (err) {
+            authStatus = err.status;
+        }
+        check('重试：401 不重试', authCalls === 1 && authStatus === 401, `${authCalls} 次`);
+        const afterDelays = [];
+        await withRetry(async () => {
+            throw Object.assign(new Error('429'), { status: 429, retryAfterMs: 3000 });
+        }, { attempts: 2, sleepFn: async (ms) => { afterDelays.push(ms); }, baseDelayMs: 1 }).catch(() => { });
+        check('重试：遵守 Retry-After', afterDelays[0] >= 3000, JSON.stringify(afterDelays));
+        check('重试：Retry-After 支持秒数与 HTTP 日期', parseRetryAfter('2') === 2000 && (parseRetryAfter(new Date(Date.now() + 5000).toUTCString()) ?? 0) > 3000);
+        check('重试：5xx 可重试、4xx 不可', isRetryable({ status: 503 }) && !isRetryable({ status: 404 }) && !isRetryable({ status: 422 }));
+        let flakyHits = 0;
+        const flakyServer = http.createServer((req, res) => {
+            req.resume();
+            req.on('end', () => {
+                flakyHits++;
+                if (flakyHits === 1) {
+                    res.writeHead(429, { 'retry-after': '0' });
+                    res.end('rate limited');
+                    return;
+                }
+                res.writeHead(200, { 'content-type': 'text/event-stream' });
+                res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'ok' } }] })}\n\n`);
+                res.write('data: [DONE]\n\n');
+                res.end();
+            });
+        });
+        await new Promise((resolve) => flakyServer.listen(0, '127.0.0.1', resolve));
+        const flakyPort = flakyServer.address().port;
+        let retryNotices = 0;
+        let flakyText = '';
+        for await (const ev of streamChat({
+            cfg: loadConfig({ provider: 'openai', baseURL: `http://127.0.0.1:${flakyPort}`, apiKey: 'k', dataDir: path.join(tmp, 'home-retry'), cwd: tmp }),
+            systemPrompt: 's',
+            messages: [makeMessage('user', 'hi')],
+            tools: [],
+            onRetry: () => { retryNotices++; },
+        })) {
+            if (ev.type === 'text')
+                flakyText += ev.delta;
+        }
+        await new Promise((resolve) => flakyServer.close(() => resolve()));
+        check('重试：真实请求 429 后自动恢复', flakyText === 'ok' && flakyHits === 2 && retryNotices === 1, `hits=${flakyHits} notices=${retryNotices}`);
+        const glob = await executeTool('glob', { pattern: '**/*.json' }, cfg);
+        check('glob 查找文件', glob.ok && glob.output.includes('package.json'), glob.output.slice(0, 120));
+        const grep = await executeTool('grep', { pattern: 'demo', glob: '*.json' }, cfg);
+        check('grep 搜索内容', grep.ok && grep.output.includes('package.json'), grep.output.slice(0, 120));
+        const read = await executeTool('read_file', { path: 'package.json' }, cfg);
+        check('read_file 输出行号', read.ok && read.output.includes('1 |'), read.output.slice(0, 120));
+        const edit = await executeTool('edit_file', { path: 'package.json', old_str: 'demo', new_str: 'demo2' }, cfg);
+        check('edit_file 精确替换', edit.ok && fs.readFileSync(path.join(tmp, 'package.json'), 'utf8').includes('demo2'), edit.output);
+        const noMatch = await executeTool('edit_file', { path: 'package.json', old_str: 'missing', new_str: 'x' }, cfg);
+        check('edit_file 拒绝不存在的原文', !noMatch.ok, noMatch.output);
+        fs.writeFileSync(path.join(tmp, 'fuzzy.txt'), 'function f() {\n    return 1;\n}\n');
+        const fuzzyEdit = await executeTool('edit_file', {
+            path: 'fuzzy.txt',
+            old_str: 'function f() {\n  return 1;\n}',
+            new_str: 'function f() {\n  return 2;\n}',
+        }, cfg);
+        check('编辑：缩进差异走模糊匹配', fuzzyEdit.ok && fs.readFileSync(path.join(tmp, 'fuzzy.txt'), 'utf8') === 'function f() {\n  return 2;\n}\n' && fuzzyEdit.output.includes('模糊匹配'), fuzzyEdit.output);
+        fs.writeFileSync(path.join(tmp, 'dup.txt'), 'a\nfoo\nb\nfoo\nc\n');
+        const dup = await executeTool('edit_file', { path: 'dup.txt', old_str: 'foo', new_str: 'bar' }, cfg);
+        check('编辑：多重匹配返回行号与上下文', !dup.ok && dup.output.includes('第 2 行') && dup.output.includes('第 4 行'), dup.output);
+        fs.writeFileSync(path.join(tmp, 'dollar.txt'), 'price: 10\n');
+        const dollar = await executeTool('edit_file', { path: 'dollar.txt', old_str: '10', new_str: '$&$1' }, cfg);
+        check('编辑：new_str 里的 $ 不被当成替换模式', dollar.ok && fs.readFileSync(path.join(tmp, 'dollar.txt'), 'utf8') === 'price: $&$1\n', fs.readFileSync(path.join(tmp, 'dollar.txt'), 'utf8'));
+        fs.writeFileSync(path.join(tmp, 'p.txt'), 'one\ntwo\nthree\nfour\nfive\n');
+        const multiHunk = '--- a/p.txt\n+++ b/p.txt\n@@ -1,2 +1,2 @@\n one\n-two\n+TWO\n@@ -4,2 +4,2 @@\n four\n-five\n+FIVE\n';
+        const patched = await executeTool('apply_patch', { patch: multiHunk }, cfg);
+        check('编辑：apply_patch 多 hunk', patched.ok && fs.readFileSync(path.join(tmp, 'p.txt'), 'utf8') === 'one\nTWO\nthree\nfour\nFIVE\n', patched.output);
+        const beforeBad = fs.readFileSync(path.join(tmp, 'p.txt'), 'utf8');
+        const badPatch = '--- a/p.txt\n+++ b/p.txt\n@@ -1,1 +1,1 @@\n one\n+ONE\n@@ -9,1 +9,1 @@\n nonexistent\n+X\n';
+        const badResult = await executeTool('apply_patch', { patch: badPatch }, cfg);
+        check('编辑：apply_patch 任一 hunk 失败则整体不写入', !badResult.ok && fs.readFileSync(path.join(tmp, 'p.txt'), 'utf8') === beforeBad, badResult.output);
+        const filePatch = '*** Add File: new/dir/n.txt\n+hello\n*** Delete File: dup.txt\n';
+        const fileResult = await executeTool('apply_patch', { patch: filePatch }, cfg);
+        check('编辑：apply_patch 支持新增与删除文件', fileResult.ok && fs.readFileSync(path.join(tmp, 'new/dir/n.txt'), 'utf8').trim() === 'hello' && !fs.existsSync(path.join(tmp, 'dup.txt')), fileResult.output);
+        // ---- 并行与写锁 ----
+        const mk = (name) => ({ id: name, name, args: {} });
+        const batched = batchToolCalls([mk('read_file'), mk('grep'), mk('write_file'), mk('read_file'), mk('glob')]);
+        check('并行：连续只读合批、写类为屏障', batched.length === 3 && batched[0].length === 2 && batched[1].length === 1 && batched[2].length === 2, batched.map((b) => b.map((c) => c.name).join('+')).join(' | '));
+        check('写锁：只读工具不占锁、bash 占全局锁', lockKeysFor('read_file', { path: 'a.txt' }, cfg).length === 0
+            && lockKeysFor('bash', { command: 'ls' }, cfg)[0] === GLOBAL_LOCK
+            && lockKeysFor('write_file', { path: 'a.txt' }, cfg)[0].endsWith('a.txt'), JSON.stringify(lockKeysFor('write_file', { path: 'a.txt' }, cfg)));
+        let sameConcurrent = 0;
+        let sameMax = 0;
+        const sameKey = path.join(tmp, 'locked.txt');
+        await Promise.all([1, 2, 3].map(() => withPathLocks([sameKey], async () => {
+            sameConcurrent++;
+            sameMax = Math.max(sameMax, sameConcurrent);
+            await new Promise((resolve) => setTimeout(resolve, 15));
+            sameConcurrent--;
+        })));
+        check('写锁：同一路径串行执行', sameMax === 1, `峰值并发 ${sameMax}`);
+        let otherConcurrent = 0;
+        let otherMax = 0;
+        await Promise.all([1, 2].map((i) => withPathLocks([path.join(tmp, `free-${i}.txt`)], async () => {
+            otherConcurrent++;
+            otherMax = Math.max(otherMax, otherConcurrent);
+            await new Promise((resolve) => setTimeout(resolve, 15));
+            otherConcurrent--;
+        })));
+        check('写锁：不同路径互不阻塞', otherMax === 2, `峰值并发 ${otherMax}`);
+        let lockErrors = 0;
+        await withPathLocks([sameKey], async () => { throw new Error('boom'); }).catch(() => { lockErrors++; });
+        const afterFailure = await withPathLocks([sameKey], async () => 'ok');
+        check('写锁：前一个任务失败不会卡死后续', lockErrors === 1 && afterFailure === 'ok');
+        // ---- 子 agent ----
+        const parentSession = createSession(tmp);
+        const poolSeen = [];
+        const pool = new SubagentPool({
+            cfg,
+            approval: new ApprovalPolicy('writes'),
+            emit: (event) => {
+                if (event.type === 'subagent')
+                    poolSeen.push(`${event.activity.index}:${event.activity.status}:${event.activity.toolCount}`);
+            },
+            confirm: async (request, label) => {
+                poolSeen.push(`${label}:${request.name}`);
+                return 'yes';
+            },
+        });
+        const subResult = await pool.spawn('请写入一个子 agent 文件');
+        check('子 agent：返回子会话的最终答复', subResult.ok && subResult.output.includes('演示回复'), subResult.output.slice(0, 80));
+        check('子 agent：父会话不被子 agent 写入', parentSession.messages.length === 0);
+        check('子 agent：授权冒泡到主会话并标明来源', poolSeen.some((entry) => entry.startsWith('子 agent #1:write_file')), poolSeen.join(' | '));
+        check('子 agent：活动事件带工具计数', poolSeen.some((entry) => entry === '1:done:1'), poolSeen.join(' | '));
+        const order = [];
+        const lastStatus = new Map();
+        const serialPool = new SubagentPool({
+            cfg,
+            approval: new ApprovalPolicy('never'),
+            emit: (event) => {
+                if (event.type !== 'subagent')
+                    return;
+                const { index, status } = event.activity;
+                // 每次子 agent 有动静都会重发事件，这里只记录状态跃迁
+                if (lastStatus.get(index) === status)
+                    return;
+                lastStatus.set(index, status);
+                order.push(`${status === 'running' ? 'start' : status === 'done' ? 'end' : 'error'}${index}`);
+            },
+            confirm: async () => 'yes',
+        }, 1);
+        await Promise.all([serialPool.spawn('读取文件 package.json'), serialPool.spawn('读取文件 package.json')]);
+        check('子 agent：并发上限生效（limit=1 时严格串行）', order.join(',') === 'start1,end1,start2,end2', order.join(','));
+        const depthPool = new SubagentPool({
+            cfg,
+            approval: new ApprovalPolicy('never'),
+            emit: () => { },
+            confirm: async () => 'yes',
+        });
+        await depthPool.spawn('用子 agent 并行看一下项目');
+        check('子 agent：深度固定为 1，子 agent 不能再派子 agent', depthPool.spawned === 1);
+        // ---- MCP ----
+        const fixture = [
+            "import fs from 'node:fs';",
+            "let buf = '';",
+            "const argv = process.argv.slice(2);",
+            "const failFlag = argv.indexOf('--fail-first');",
+            "const marker = failFlag >= 0 ? argv[failFlag + 1] : null;",
+            "let calls = 0;",
+            "const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');",
+            "function handle(line) {",
+            "  let msg;",
+            "  try { msg = JSON.parse(line); } catch { return; }",
+            "  if (msg.method === 'initialize') {",
+            "    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'echo', version: '1.0.0' } } });",
+            "  } else if (msg.method === 'notifications/initialized') {",
+            "    return;",
+            "  } else if (msg.method === 'tools/list') {",
+            "    send({ jsonrpc: '2.0', id: msg.id, result: { tools: [ { name: 'echo', description: '回显文本', inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] } } ] } });",
+            "  } else if (msg.method === 'tools/call') {",
+            "    calls++;",
+            "    if (marker && !fs.existsSync(marker)) { fs.writeFileSync(marker, '1'); process.exit(1); }",
+            "    send({ jsonrpc: '2.0', id: msg.id, result: { content: [ { type: 'text', text: 'echo: ' + (msg.params.arguments?.text ?? '') } ] } });",
+            "  } else if (msg.id !== undefined) {",
+            "    send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'unknown method ' + msg.method } });",
+            "  }",
+            "}",
+            "process.stdin.on('data', (chunk) => {",
+            "  buf += chunk.toString();",
+            "  let nl = buf.indexOf('\\n');",
+            "  while (nl >= 0) {",
+            "    const line = buf.slice(0, nl).trim();",
+            "    buf = buf.slice(nl + 1);",
+            "    nl = buf.indexOf('\\n');",
+            "    if (line) handle(line);",
+            "  }",
+            "});",
+        ].join('\n');
+        const mcpDir = path.join(tmp, 'mcp');
+        fs.mkdirSync(mcpDir, { recursive: true });
+        const serverPath = path.join(mcpDir, 'echo-server.mjs');
+        fs.writeFileSync(serverPath, fixture);
+        const mcpFile = path.join(tmp, '.forge', 'mcp.json');
+        fs.writeFileSync(mcpFile, JSON.stringify({ servers: { echo: { command: 'node', args: [serverPath] } } }));
+        const registry = await McpRegistry.create(cfg, () => { });
+        const mcpDefs = registry.toolDefinitions();
+        check('MCP：握手并列出外部工具', registry.count === 1 && mcpDefs.some((t) => t.name === 'mcp__echo__echo'), JSON.stringify(mcpDefs.map((t) => t.name)));
+        check('MCP：外部工具默认需要授权', mcpDefs.every((t) => t.readOnly === false));
+        const mcpCall = await registry.call('mcp__echo__echo', { text: 'hi' });
+        check('MCP：调用外部工具并取回文本', mcpCall.ok && mcpCall.output.includes('echo: hi'), mcpCall.output);
+        check('MCP：未知工具名有明确报错', !(await registry.call('mcp__echo__nope', {})).ok);
+        await registry.close();
+        fs.writeFileSync(mcpFile, JSON.stringify({
+            servers: { echo: { command: 'node', args: [serverPath, '--fail-first', path.join(mcpDir, 'crashed')] } },
+        }));
+        const flakyRegistry = await McpRegistry.create(cfg, () => { });
+        const revived = await flakyRegistry.call('mcp__echo__echo', { text: 'after' });
+        check('MCP：服务器崩溃后按退避重启并重试成功', revived.ok && revived.output.includes('echo: after'), revived.output);
+        await flakyRegistry.close();
+        fs.rmSync(mcpFile, { force: true });
+        // ---- 联网工具 ----
+        check('web_fetch：阻断内网与回环地址', ['localhost', '127.0.0.1', '10.0.0.5', '192.168.1.1', '172.16.3.4', '169.254.1.1', '::1', 'box.local'].every(isBlockedHost)
+            && !isBlockedHost('example.com') && !isBlockedHost('8.8.8.8'));
+        check('web_fetch：HTML 转纯文本去标签与脚本', htmlToText('<html><script>bad()</script><style>.a{}</style><h1>标题</h1><p>正文 &amp; 实体</p></html>') === '标题\n正文 & 实体');
+        check('web_fetch：拒绝非 http 协议与内网 URL', !(await webFetchTool({ url: 'file:///etc/passwd' })).ok && !(await webFetchTool({ url: 'http://127.0.0.1:1/' })).ok);
+        // ---- 上下文预算 ----
+        check('上下文：token 估算区分 CJK', estimateTokens('中文') === 2 && estimateTokens('abcd') === 1, `${estimateTokens('中文')}/${estimateTokens('abcd')}`);
+        check('上下文：按模型名匹配预算', contextBudget('claude-sonnet-4-5') === 200_000 && contextBudget('gemini-2.5-pro') === 1_000_000 && contextBudget('unknown-model') === 128_000);
+        const tight = checkBudget(85, 100);
+        const over = checkBudget(96, 100);
+        check('上下文：80% 触发压缩、95% 报错', tight.shouldCompact && !tight.overflow && over.overflow);
+        fs.mkdirSync(path.join(tmp, 'mapdir'), { recursive: true });
+        fs.writeFileSync(path.join(tmp, 'mapdir', 'mod.ts'), 'export function alpha() {}\nexport class Beta {}\n');
+        const repoMap = await executeTool('repo_map', { limit: 100 }, cfg);
+        check('repo_map：按目录列出顶层声明', repoMap.ok && repoMap.output.includes('mapdir/') && repoMap.output.includes('alpha') && repoMap.output.includes('Beta'), repoMap.output.split('\n').slice(0, 4).join(' / '));
+        const stepSession = createSession(tmp);
+        await runTurn('请写入一个 selftest 文件', {
+            cfg: { ...cfg, maxSteps: 1 },
+            session: stepSession,
+            emit: () => { },
+            confirm: async () => 'yes',
+            approval: new ApprovalPolicy('never'),
+        });
+        check('上下文：到单轮步数上限时给出继续提示', stepSession.messages.some((m) => m.role === 'info' && m.content.includes('上限')), stepSession.messages.filter((m) => m.role === 'info').map((m) => m.content).join(' | '));
+        // ---- TUI 渲染 ----
+        const md = renderMarkdown('## 标题\n正文有 `代码` 与 **粗体**\n\n- 项目一\n- 项目二\n\n```ts\nconst a = 1;\n```', 60);
+        const mdPlain = md.map((line) => stripAnsi(line.text));
+        check('渲染：Markdown 标题/列表/围栏', mdPlain.some((line) => line.includes('■ 标题'))
+            && mdPlain.some((line) => line.includes('• 项目一'))
+            && mdPlain.some((line) => line.includes('const a = 1;'))
+            && mdPlain.some((line) => line.includes('│ ')), mdPlain.slice(0, 8).join(' / '));
+        check('渲染：行内代码与粗体带样式', md.some((line) => line.text.includes('\x1b[36m') && stripAnsi(line.text).includes('代码'))
+            && md.some((line) => line.text.includes('\x1b[1m') && stripAnsi(line.text).includes('粗体')));
+        const hl = highlight('const a = "x"; // note', 'ts');
+        const hlStyles = hl[0].map((seg) => `${seg.text}:${seg.style}`).join('|');
+        check('渲染：代码高亮区分关键字/字符串/注释', hl[0].some((seg) => seg.text === 'const' && seg.style !== '')
+            && hl[0].some((seg) => seg.text === '"x"' && seg.style !== '')
+            && hl[0].some((seg) => seg.text.includes('//') && seg.style !== ''), hlStyles);
+        const wrapped = wrapSegments([{ text: '中文中文中文中文', style: '\x1b[36m' }], 4);
+        check('渲染：折行保留样式且不劈开 ANSI', wrapped.length === 4 && wrapped.every((line) => line.startsWith('\x1b[36m') && stringWidth(line) === 4), wrapped.map((line) => JSON.stringify(line)).join(' '));
+        const padded = fitStyled('\x1b[36mab\x1b[0m', 6);
+        check('渲染：fitStyled 保留样式并补齐宽度', stringWidth(padded) === 6 && padded.includes('\x1b[36m'), JSON.stringify(padded));
+        const diff = frameDiff(['a', 'b', 'c'], ['a', 'X', 'c']);
+        check('渲染：增量重绘只重写变化的行', diff.includes('\x1b[2;1H') && !diff.includes('\x1b[1;1H') && !diff.includes('\x1b[3;1H'), JSON.stringify(diff));
+        check('渲染：行数变化时整屏重画', frameDiff(['a', 'b'], ['a']).startsWith('\x1b[H'));
+        // ---- 发布基建 ----
+        const packageRoot = fileURLToPath(new URL('../../', import.meta.url));
+        const licensePath = path.join(packageRoot, 'LICENSE');
+        check('基建：MIT LICENSE 存在', fs.existsSync(licensePath) && fs.readFileSync(licensePath, 'utf8').includes('MIT License'));
+        const pkg = JSON.parse(fs.readFileSync(path.join(packageRoot, 'package.json'), 'utf8'));
+        const bin = pkg.bin;
+        const engines = pkg.engines;
+        const files = pkg.files;
+        check('基建：package.json 可发布', pkg.name === 'mlirelth-forge' && pkg.private !== true && pkg.license === 'MIT'
+            && bin?.forge === 'dist/main.js' && engines?.node === '>=20.0.0'
+            && Array.isArray(files) && files.includes('dist') && files.includes('LICENSE'), JSON.stringify({ name: pkg.name, bin, engines, files }));
+        const tsconfig = JSON.parse(fs.readFileSync(path.join(packageRoot, 'tsconfig.json'), 'utf8'));
+        check('基建：tsconfig 把 .ts 导入改写成 .js 并输出到 dist', tsconfig.compilerOptions.rewriteRelativeImportExtensions === true
+            && tsconfig.compilerOptions.outDir === 'dist'
+            && tsconfig.compilerOptions.noEmit === false, JSON.stringify(tsconfig.compilerOptions));
+        check('基建：入口带 shebang（编译后可当 bin 直接执行）', fs.readFileSync(path.join(packageRoot, 'src', 'main.ts'), 'utf8').startsWith('#!/usr/bin/env node'));
+        const ciPath = path.join(packageRoot, '.github', 'workflows', 'ci.yml');
+        const ci = fs.existsSync(ciPath) ? fs.readFileSync(ciPath, 'utf8') : '';
+        check('基建：CI 覆盖三平台与多个 Node 版本', ci.includes('windows-latest') && ci.includes('macos-latest') && ci.includes('ubuntu-latest') && ci.includes("'20'"), ci.split('\n').filter((line) => line.includes('os:') || line.includes('node:')).join(' / '));
+        const shell = await executeTool('bash', { command: 'node -v' }, cfg);
+        check('基建：缺密钥时开场就给出可读提示', configWarning(loadConfig({ provider: 'openai', apiKey: '', dataDir: path.join(tmp, 'h1'), cwd: tmp }))?.includes('API key') === true
+            && configWarning(loadConfig({ provider: 'openai', apiKey: 'sk-x', dataDir: path.join(tmp, 'h2'), cwd: tmp })) === null
+            && configWarning(loadConfig({ provider: 'mock', dataDir: path.join(tmp, 'h3'), cwd: tmp })) === null
+            && configWarning(loadConfig({ provider: 'ollama', apiKey: '', dataDir: path.join(tmp, 'h4'), cwd: tmp })) === null);
+        check('bash 执行命令', shell.ok && shell.output.includes('v'), shell.output.slice(0, 80));
+        // ---- 五项缺陷的回归 ----
+        fs.writeFileSync(path.join(tmp, 'keep.txt'), 'IMPORTANT\n');
+        const noContent = await executeTool('write_file', { path: 'keep.txt' }, cfg);
+        check('缺陷：write_file 缺 content 时报错且不落盘', !noContent.ok && noContent.output.includes('缺少 content') && fs.readFileSync(path.join(tmp, 'keep.txt'), 'utf8') === 'IMPORTANT\n', noContent.output);
+        const emptyContent = await executeTool('write_file', { path: 'blank.txt', content: '' }, cfg);
+        check('缺陷：write_file 显式 content:"" 仍合法', emptyContent.ok && fs.readFileSync(path.join(tmp, 'blank.txt'), 'utf8') === '', emptyContent.output);
+        const noNewStr = await executeTool('edit_file', { path: 'keep.txt', old_str: 'IMPORTANT' }, cfg);
+        check('缺陷：edit_file 缺 new_str 时报错且不落盘', !noNewStr.ok && noNewStr.output.includes('缺少 new_str') && fs.readFileSync(path.join(tmp, 'keep.txt'), 'utf8') === 'IMPORTANT\n', noNewStr.output);
+        const emptyNewStr = await executeTool('edit_file', { path: 'keep.txt', old_str: 'IMPORTANT', new_str: '' }, cfg);
+        check('缺陷：edit_file 显式 new_str:"" 仍合法（删除该段）', emptyNewStr.ok && fs.readFileSync(path.join(tmp, 'keep.txt'), 'utf8') === '\n', emptyNewStr.output);
+        const promptText = buildSystemPrompt(cfg);
+        check('缺陷：提示词说明并行/授权可拒/快照可回滚', promptText.includes('run in parallel') && promptText.includes('may refuse') && promptText.includes('roll back with /undo'));
+        check('缺陷：三家截断信号都被识别', isTruncated('length') && isTruncated('max_tokens') && isTruncated('MAX_TOKENS') && !isTruncated('stop') && !isTruncated('tool_calls'));
+        const lateScript = path.join(tmp, 'late.mjs');
+        fs.writeFileSync(lateScript, "import fs from 'node:fs';\nsetTimeout(() => fs.writeFileSync('late-marker.txt', 'x'), 900);\n");
+        const bashAbort = new AbortController();
+        setTimeout(() => bashAbort.abort(), 150);
+        const startedAt = Date.now();
+        const cancelledRun = await runCommand('node late.mjs', tmp, 60_000, bashAbort.signal);
+        const took = Date.now() - startedAt;
+        await new Promise((resolve) => setTimeout(resolve, 1300));
+        check('缺陷：取消 bash 会杀掉进程树且无副作用', cancelledRun.cancelled && took < 800 && !fs.existsSync(path.join(tmp, 'late-marker.txt')), `cancelled=${cancelledRun.cancelled} took=${took}ms marker=${fs.existsSync(path.join(tmp, 'late-marker.txt'))}`);
+        const parseSrv = await serveSse([
+            JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'bad', function: { name: 'bash', arguments: '{"command":' } }] } }] }),
+            JSON.stringify({ choices: [{ finish_reason: 'tool_calls' }] }),
+            '[DONE]',
+        ]);
+        const parseSession = createSession(tmp);
+        let parsePrompts = 0;
+        let parseSnapshots = 0;
+        await runTurn('跑一下', {
+            cfg: { ...loadConfig({ provider: 'openai', baseURL: parseSrv.url, apiKey: 'k', dataDir: path.join(tmp, 'home-parse'), cwd: tmp }), maxSteps: 1, approval: 'writes' },
+            session: parseSession,
+            emit: () => { },
+            confirm: async () => { parsePrompts++; return 'yes'; },
+            approval: new ApprovalPolicy('writes'),
+            snapshots: { create: () => { parseSnapshots++; return { id: 1, createdAt: 0, label: '', kind: 'git' }; } },
+        });
+        await parseSrv.close();
+        check('缺陷：参数非法时不弹授权、不建快照', parsePrompts === 0 && parseSnapshots === 0
+            && parseSession.messages.some((m) => m.role === 'tool' && m.status === 'error'), `prompts=${parsePrompts} snapshots=${parseSnapshots}`);
+        const truncSrv = await serveSse([
+            JSON.stringify({ choices: [{ delta: { content: '半截回答' } }] }),
+            JSON.stringify({ choices: [{ finish_reason: 'length' }] }),
+            '[DONE]',
+        ]);
+        const truncCfg = { ...loadConfig({ provider: 'openai', baseURL: truncSrv.url, apiKey: 'k', dataDir: path.join(tmp, 'home-trunc'), cwd: tmp }), maxSteps: 1 };
+        const truncSession = createSession(tmp);
+        await runTurn('第一次', { cfg: truncCfg, session: truncSession, emit: () => { }, confirm: async () => 'yes', approval: new ApprovalPolicy('never') });
+        await truncSrv.close();
+        check('缺陷：输出被截断时提示用户并留下下一轮提示', truncSession.messages.some((m) => m.role === 'info' && m.content.includes('截断'))
+            && typeof truncSession.pendingNote === 'string'
+            && truncSession.pendingNote.includes('cut off by the output length limit'), JSON.stringify(truncSession.pendingNote));
+        const noteSrv = await serveSse([
+            JSON.stringify({ choices: [{ delta: { content: 'ok' } }] }),
+            JSON.stringify({ choices: [{ finish_reason: 'stop' }] }),
+            '[DONE]',
+        ]);
+        await runTurn('第二次', {
+            cfg: { ...truncCfg, baseURL: noteSrv.url },
+            session: truncSession,
+            emit: () => { },
+            confirm: async () => 'yes',
+            approval: new ApprovalPolicy('never'),
+        });
+        await noteSrv.close();
+        check('缺陷：截断提示只带一次，用完即清空', truncSession.pendingNote === undefined && noteSrv.body().includes('<note>'), noteSrv.body().includes('<note>') ? '请求里带了 note' : '请求里没带 note');
+        const escaped = await executeTool('write_file', { path: '../escape.txt', content: 'x' }, cfg);
+        // ---- 缺 path 与重复失败 ----
+        const noPathRead = await executeTool('read_file', {}, cfg);
+        const noPathEdit = await executeTool('edit_file', { old_str: 'x', new_str: 'y' }, cfg);
+        check('缺陷：缺 path 时给出明确报错而不是 EISDIR', !noPathRead.ok && noPathRead.output.includes('缺少 path')
+            && !noPathEdit.ok && noPathEdit.output.includes('缺少 path')
+            && !noPathRead.output.includes('EISDIR'), `${noPathRead.output} | ${noPathEdit.output}`);
+        const emptyDirPath = await executeTool('list_dir', { path: '' }, cfg);
+        check('缺陷：list_dir 的空 path 仍按「默认 .」处理', emptyDirPath.ok, emptyDirPath.output.slice(0, 60));
+        check('重复失败：指纹与参数键顺序无关', fingerprint('read_file', { path: 'a', offset: 1 }) === fingerprint('read_file', { offset: 1, path: 'a' })
+            && fingerprint('read_file', { path: 'a' }) !== fingerprint('read_file', { path: 'b' }));
+        const guard = new RepeatGuard();
+        check('重复失败：第一次失败不拦，第二次相同失败才拦', guard.shouldSkip('read_file', { path: 'a' }) === null
+            && (guard.recordFailure('read_file', { path: 'a' }, 'ENOENT'), guard.shouldSkip('read_file', { path: 'a' }) !== null)
+            && guard.shouldSkip('read_file', { path: 'b' }) === null);
+        guard.recordSuccess('read_file', true);
+        check('重复失败：只读工具成功不解除拦截', guard.shouldSkip('read_file', { path: 'a' }) !== null);
+        guard.recordSuccess('write_file', false);
+        check('重复失败：写成功后解除拦截', guard.shouldSkip('read_file', { path: 'a' }) === null);
+        guard.recordFailure('read_file', { path: 'a' }, 'ENOENT');
+        guard.recordSuccess('spawn_agent', true);
+        check('重复失败：子 agent 成功也解除拦截（可能改过文件）', guard.shouldSkip('read_file', { path: 'a' }) === null);
+        // 逐请求脚本化的 SSE 服务器
+        const serveScript = async (steps) => {
+            let index = 0;
+            const server = http.createServer((req, res) => {
+                req.resume();
+                req.on('end', () => {
+                    const step = steps[index++];
+                    res.writeHead(200, { 'content-type': 'text/event-stream' });
+                    if (step?.call) {
+                        res.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: `c${index}`, function: step.call }] } }] })}\n\n`);
+                        res.write(`data: ${JSON.stringify({ choices: [{ finish_reason: 'tool_calls' }] })}\n\n`);
+                    }
+                    else {
+                        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '结束' } }] })}\n\n`);
+                        res.write(`data: ${JSON.stringify({ choices: [{ finish_reason: 'stop' }] })}\n\n`);
+                    }
+                    res.write('data: [DONE]\n\n');
+                    res.end();
+                });
+            });
+            await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+            const port = server.address().port;
+            return { url: `http://127.0.0.1:${port}`, close: () => new Promise((resolve) => server.close(() => resolve())) };
+        };
+        const runScript = async (steps) => {
+            const server = await serveScript(steps);
+            const session = createSession(tmp);
+            await runTurn('x', {
+                cfg: { ...loadConfig({ provider: 'openai', baseURL: server.url, apiKey: 'k', dataDir: path.join(tmp, 'home-script'), cwd: tmp }), maxSteps: 8 },
+                session,
+                emit: () => { },
+                confirm: async () => 'yes',
+                approval: new ApprovalPolicy('never'),
+            });
+            await server.close();
+            return session.messages.filter((m) => m.role === 'tool');
+        };
+        const repeated = await runScript(Array.from({ length: 4 }, () => ({ call: { name: 'read_file', arguments: '{"path":"nope.txt"}' } })));
+        check('重复失败：连续 4 次相同失败只有第 1 次真的执行', repeated.map((m) => m.status).join(',') === 'error,skipped,skipped,skipped'
+            // 第 1 条必须是真的读过文件（ENOENT），而不是参数缺失被拦
+            && (repeated[0]?.content ?? '').includes('ENOENT')
+            && (repeated[1]?.content ?? '').includes('已跳过执行'), repeated.map((m) => `${m.status}:${(m.content ?? '').slice(0, 40)}`).join(' || '));
+        const legitRetry = await runScript([
+            { call: { name: 'bash', arguments: '{"command":"exit 1"}' } },
+            { call: { name: 'write_file', arguments: '{"path":"retry.txt","content":"x"}' } },
+            { call: { name: 'bash', arguments: '{"command":"exit 1"}' } },
+        ]);
+        check('重复失败：改过文件后的相同命令不被拦截', legitRetry.map((m) => `${m.toolName}:${m.status}`).join(',') === 'bash:error,write_file:done,bash:error', legitRetry.map((m) => `${m.toolName}:${m.status}`).join(','));
+        check('工具层路径沙箱', !escaped.ok && escaped.output.includes('超出工作目录'), escaped.output);
+        const session = createSession(tmp);
+        let finalText = '';
+        let toolDone = 0;
+        let toolOutput = '';
+        const ctx = {
+            cfg,
+            session,
+            emit: (event) => {
+                if (event.type === 'delta')
+                    finalText += event.text;
+                if (event.type === 'update' && event.message.role === 'tool' && event.message.status === 'done') {
+                    toolDone++;
+                    toolOutput = event.message.content;
+                }
+            },
+            confirm: async () => 'yes',
+            approval: new ApprovalPolicy(cfg.approval),
+        };
+        await runTurn('请写入一个 selftest 文件', ctx);
+        const written = fs.existsSync(path.join(tmp, 'forge-selftest.txt'));
+        check('mock 模型流式输出', finalText.includes('演示回复') && finalText.length > 20, `${finalText.length} 字符`);
+        check('工具调用真实写入文件', toolDone === 1 && written, toolOutput.slice(0, 100));
+        check('消息链完整', ['user', 'assistant', 'tool'].every((r) => session.messages.some((m) => m.role === r)));
+        check('工具结果回流后模型给出最终答复', session.messages.filter((m) => m.role === 'assistant').length === 2);
+        check('token 用量统计', session.usage.input > 0 && session.usage.output > 0, JSON.stringify(session.usage));
+        saveSession(cfg.dataDir, session);
+        const reloaded = loadSession(cfg.dataDir, session.id);
+        check('会话持久化与恢复', reloaded !== null && reloaded.messages.length === session.messages.length);
+        for (let i = 0; i < 12; i++) {
+            session.messages.push({ id: `x${i}`, role: 'user', content: `历史消息 ${i}`, createdAt: Date.now() });
+        }
+        const before = session.messages.length;
+        const compactResult = await compactSession(ctx);
+        check('上下文压缩', session.messages.length < before && session.messages[0].content.includes('context-summary'), compactResult);
+    }
+    catch (err) {
+        check('自检过程无异常', false, err instanceof Error ? err.stack ?? err.message : String(err));
+    }
+    finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+    console.log('Forge 离线自检（无需 API key / 无需联网）');
+    for (const c of checks)
+        console.log(`  ${c.ok ? '✓' : '✗'} ${c.name}${c.detail && !c.ok ? `  → ${c.detail}` : ''}`);
+    const passed = checks.filter((c) => c.ok).length;
+    console.log(`\n  ${passed}/${checks.length} 项通过`);
+    process.exitCode = checks.every((c) => c.ok) ? 0 : 1;
+}

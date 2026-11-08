@@ -1,0 +1,23 @@
+{
+  "name": "mlirelth-forge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "终端里的 AI 编程助手：TUI + LLM + 工具调用，灵感来自 pi / opencode",
+  "type": "module",
+  "bin": {
+    "forge": "./src/main.ts"
+  },
+  "engines": {
+    "node": ">=23.6.0"
+  },
+  "scripts": {
+    "start": "node --no-warnings src/main.ts",
+    "dev": "node --no-warnings src/main.ts --provider mock",
+    "typecheck": "tsc --noEmit",
+    "check": "node --no-warnings src/main.ts --selftest"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}
