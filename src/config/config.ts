@@ -61,11 +61,14 @@ export function loadConfig(overrides: ConfigOverrides = {}): Config {
   const baseURL = overrides.baseURL ?? env.FORGE_BASE_URL ?? env.OPENAI_BASE_URL ?? file.baseURL ?? preset.baseURL;
   const model = overrides.model ?? env.FORGE_MODEL ?? file.model ?? preset.model;
   const keyFromPreset = preset.keyEnv ? env[preset.keyEnv] : undefined;
-  const apiKey = overrides.apiKey ?? env.FORGE_API_KEY ?? keyFromPreset ?? env.OPENAI_API_KEY ?? '';
+  // OPENAI_API_KEY 兜底只对 OpenAI 兼容协议生效：把它发给 Anthropic/Gemini 端点
+  // 既是错误的鉴权，也是把密钥泄漏给第三方
+  const protocol = provider === 'mock' ? 'mock' : preset.protocol;
+  const genericFallback = protocol === 'openai' ? env.OPENAI_API_KEY : undefined;
+  const apiKey = overrides.apiKey ?? env.FORGE_API_KEY ?? keyFromPreset ?? genericFallback ?? '';
   const approval: ApprovalMode = overrides.yes
     ? 'never'
     : overrides.approval ?? file.approval ?? 'writes';
-  const protocol = provider === 'mock' ? 'mock' : preset.protocol;
   return {
     provider,
     protocol,

@@ -25,6 +25,7 @@ export const BUILTIN_COMMANDS: CommandSpec[] = [
   { name: 'undo', description: '回到改动前的快照', usage: '[编号]', source: 'builtin' },
   { name: 'checkpoints', description: '列出本会话的快照', usage: '', source: 'builtin' },
   { name: 'mcp', description: '查看 MCP 服务器连接状态', usage: '', source: 'builtin' },
+  { name: 'hooks-trust', description: '确认信任项目级 hooks 配置', usage: '', source: 'builtin' },
   { name: 'model', description: '查看或切换模型', usage: '[名称]', source: 'builtin' },
   { name: 'provider', description: '切换服务商', usage: '<名称>', source: 'builtin' },
   { name: 'config', description: '查看当前配置（脱敏）', usage: '', source: 'builtin' },

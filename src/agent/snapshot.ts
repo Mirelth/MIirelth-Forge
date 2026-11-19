@@ -13,12 +13,47 @@ const IGNORED_DIRS = new Set([
 ]);
 const MAX_COPY_FILE = 2 * 1024 * 1024;
 const MAX_COPY_FILES = 5000;
+/** 非 git 快照的文件清单：恢复时只删除「清单里没有」的文件，没拷进快照的既有文件绝不误删 */
+const MANIFEST_NAME = '.forge-manifest.json';
 
 /** 明显只读的 bash 命令不建快照，避免连续查询把仓库反复哈希一遍 */
 const READ_ONLY_COMMANDS = new Set([
   'ls', 'cat', 'head', 'tail', 'wc', 'pwd', 'which', 'echo', 'stat', 'file',
   'rg', 'fd', 'find', 'du', 'df', 'env', 'date', 'whoami', 'uname',
 ]);
+
+/** 白名单命令带上这些参数就可能写/删文件（find -delete、tee 等），不再视为只读 */
+const MUTATING_FLAGS = new Set(['-delete', '-exec', '-execdir', '-ok', '-okdir', '-fprint', '-fprint0', '-fprintf', '-fls']);
+
+/** git 的这些子命令只读；branch/remote/config 等可写形式不在此列，一律建快照 */
+const GIT_READ_ONLY_SUBS = new Set([
+  'status', 'diff', 'log', 'show', 'rev-parse', 'ls-files', 'ls-tree',
+  'blame', 'describe', 'shortlog', 'cat-file', 'for-each-ref', 'reflog',
+]);
+
+/** 引号外的重定向与控制操作符：出现即按可写处理 */
+function hasWriteOperators(command: string): boolean {
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i];
+    if (c === '\\' && quote !== "'") {
+      i++;
+      continue;
+    }
+    if (quote) {
+      if (c === quote) quote = null;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      quote = c;
+      continue;
+    }
+    if (';|&<>`'.includes(c)) return true;
+    if (c === '$' && command[i + 1] === '(') return true;
+    if (c === '\n' || c === '\r') return true;
+  }
+  return false;
+}
 
 const WRITE_TOOLS = new Set(['write_file', 'edit_file', 'apply_patch']);
 
@@ -34,13 +69,23 @@ export interface SnapshotEntry extends Snapshot {
 }
 
 export function bashNeedsSnapshot(command: string): boolean {
-  const first = command.trim().split(/\s+/)[0] ?? '';
-  if (!first) return false;
+  const trimmed = command.trim();
+  if (!trimmed) return false;
+  // `echo x > file`、`find . -delete`、`a && b`：白名单首词不代表整条命令只读
+  if (hasWriteOperators(trimmed)) return true;
+  const tokens = trimmed.split(/\s+/);
+  const first = tokens[0] ?? '';
   if (first === 'git') {
-    const sub = command.trim().split(/\s+/)[1] ?? '';
-    return !['status', 'diff', 'log', 'show', 'branch', 'remote', 'config', 'rev-parse', 'ls-files'].includes(sub);
+    const sub = tokens[1] ?? '';
+    if (sub === 'branch' || sub === 'tag') {
+      // 纯列表形式只读；带删除/改名/新建参数则可写
+      return tokens.slice(2).some((t) => /^-(d|D|-delete|-m|-M|-move|-c|-C|-copy|-f|-force)$/.test(t) || !t.startsWith('-'));
+    }
+    return !GIT_READ_ONLY_SUBS.has(sub);
   }
-  return !READ_ONLY_COMMANDS.has(first);
+  if (!READ_ONLY_COMMANDS.has(first)) return true;
+  if (first === 'find' && tokens.some((t) => MUTATING_FLAGS.has(t))) return true;
+  return false;
 }
 
 function gitEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
@@ -144,10 +189,9 @@ export class SnapshotStore {
     return path.join(this.dataDir, 'checkpoints', this.sessionId);
   }
 
-  /** 建一个快照；同一秒内的连续写入复用上一个，避免无意义的重复哈希 */
+  /** 每次写入前各建一个快照：秒级去重会让 /undo 一次回滚多次写入，宁可多哈希也不合并 */
   create(label: string): Snapshot | null {
     const now = Date.now();
-    if (this.last && now - this.last.createdAt < 1000) return this.last;
     const snapshot = this.gitDir ? this.createGit(label, now) : this.createCopy(label, now);
     if (snapshot) this.last = snapshot;
     return snapshot;
@@ -191,17 +235,27 @@ export class SnapshotStore {
     const target = path.join(this.copyRoot(), String(id));
     try {
       fs.mkdirSync(target, { recursive: true });
+      // 清单记录快照时刻的全部文件（含因体积/数量被跳过拷贝的），
+      // 恢复时据此区分「快照后新增」与「快照里就有但没拷」，后者绝不能删
+      const manifest: string[] = [];
+      const skipped: string[] = [];
       for (const abs of walkFiles(this.cwd)) {
-        const rel = path.relative(this.cwd, abs);
+        const rel = path.relative(this.cwd, abs).split(path.sep).join('/');
+        manifest.push(rel);
         try {
-          if (fs.statSync(abs).size > MAX_COPY_FILE) continue;
+          if (fs.statSync(abs).size > MAX_COPY_FILE) {
+            skipped.push(rel);
+            continue;
+          }
         } catch {
+          skipped.push(rel);
           continue;
         }
         const dest = path.join(target, rel);
         fs.mkdirSync(path.dirname(dest), { recursive: true });
         fs.copyFileSync(abs, dest);
       }
+      fs.writeFileSync(path.join(target, MANIFEST_NAME), JSON.stringify({ files: manifest, skipped }), 'utf8');
       return { id, createdAt: now, label, kind: 'copy' };
     } catch {
       this.nextId = id;
@@ -301,22 +355,37 @@ export class SnapshotStore {
     if (!fs.existsSync(source)) return `没有找到快照 #${id}。`;
     try {
       const keep = new Set<string>();
-      for (const abs of walkFiles(source)) keep.add(path.relative(source, abs).split(path.sep).join('/'));
+      for (const abs of walkFiles(source)) {
+        const rel = path.relative(source, abs).split(path.sep).join('/');
+        if (rel !== MANIFEST_NAME) keep.add(rel);
+      }
+      // 快照时刻的完整清单（含被跳过拷贝的大文件/超量文件）；旧格式快照没有清单，
+      // 无法区分「新增」与「没拷」，宁可保留全部现有文件也不误删
+      let present: Set<string> | null = null;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(path.join(source, MANIFEST_NAME), 'utf8')) as { files?: unknown };
+        if (Array.isArray(parsed.files)) present = new Set(parsed.files.filter((f): f is string => typeof f === 'string'));
+      } catch {
+        present = null;
+      }
       let removed = 0;
-      for (const abs of walkFiles(this.cwd)) {
-        const rel = path.relative(this.cwd, abs).split(path.sep).join('/');
-        if (keep.has(rel) || !deletable(rel)) continue;
-        try {
-          fs.rmSync(abs, { force: true });
-          removed++;
-        } catch { /* 忽略 */ }
+      if (present) {
+        for (const abs of walkFiles(this.cwd)) {
+          const rel = path.relative(this.cwd, abs).split(path.sep).join('/');
+          if (present.has(rel) || !deletable(rel)) continue;
+          try {
+            fs.rmSync(abs, { force: true });
+            removed++;
+          } catch { /* 忽略 */ }
+        }
       }
       for (const rel of keep) {
         const dest = path.join(this.cwd, rel);
         fs.mkdirSync(path.dirname(dest), { recursive: true });
         fs.copyFileSync(path.join(source, rel), dest);
       }
-      return `已回到快照 #${id}（恢复 ${keep.size} 个文件${removed ? `，删除 ${removed} 个快照后新增的文件` : ''}）。`;
+      const note = present ? '' : '（该快照缺少文件清单，未删除任何现有文件）';
+      return `已回到快照 #${id}（恢复 ${keep.size} 个文件${removed ? `，删除 ${removed} 个快照后新增的文件` : ''}）${note}。`;
     } catch (err) {
       return `恢复到快照 #${id} 失败：${err instanceof Error ? err.message : String(err)}`;
     }

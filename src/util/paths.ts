@@ -18,12 +18,13 @@ export function resolveWithin(cwd: string, target: string): string {
   if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
     throw new Error(`路径超出工作目录，已拒绝：${target}`);
   }
-  // cwd 本身可能是符号链接（如 macOS 的 /tmp），两边都取真实路径再比
+  // cwd 本身可能是符号链接（如 macOS 的 /tmp），两边都取真实路径再比。
+  // 解析失败（目录不存在、无权限）时不能退回纯字符串检查——那会放过符号链接逃逸
   let realCwd: string;
   try {
     realCwd = fs.realpathSync(cwd);
-  } catch {
-    return abs; // cwd 不存在时没有链接可解析，字符串检查已兜底
+  } catch (err) {
+    throw new Error(`无法解析工作目录的真实路径，已拒绝文件操作：${err instanceof Error ? err.message : String(err)}`);
   }
   try {
     if (!withinReal(realCwd, fs.realpathSync(abs))) {

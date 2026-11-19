@@ -79,10 +79,16 @@ export function parseArgs(argv: string[]): Cli {
       case '-c': case '--continue': cli.continueSession = true; break;
       case '-y': case '--yes': cli.overrides.yes = true; break;
       case '-p': case '--prompt': {
-        const [value, next] = take(i, arg);
-        cli.prompt = value;
+        // `echo "问题" | forge -p`：-p 后面没有问题文本时从 stdin 读，不报缺值
+        const inline = arg.includes('=') ? arg.slice(arg.indexOf('=') + 1) : undefined;
+        const next = argv[i + 1];
+        if (inline !== undefined) {
+          cli.prompt = inline;
+        } else if (next && !next.startsWith('-')) {
+          cli.prompt = next;
+          i += 1;
+        }
         cli.print = true;
-        i = next;
         break;
       }
       case '-s': case '--session': {

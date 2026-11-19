@@ -64,8 +64,13 @@ function shQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
+/** Seatbelt 策略里的字符串是双引号语义（反斜杠转义），不是 shell 单引号 */
+export function seatbeltQuote(s: string): string {
+  return `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
 /** Seatbelt 策略：默认拒绝一切，逐项放行 */
-function seatbeltProfile(opts: SandboxOptions): string {
+export function seatbeltProfile(opts: SandboxOptions): string {
   const writable = [opts.cwd, os.tmpdir(), '/private/tmp', '/dev/null', '/dev/zero', '/dev/random', '/dev/urandom', ...(opts.extraWritable ?? [])];
   const lines = [
     '(version 1)',
@@ -76,7 +81,7 @@ function seatbeltProfile(opts: SandboxOptions): string {
     '(allow sysctl-read)',
     '(allow mach-lookup)',
     '(allow file-read*)',
-    ...writable.map((p) => `(allow file-write* (subpath ${shQuote(p)}))`),
+    ...writable.map((p) => `(allow file-write* (subpath ${seatbeltQuote(p)}))`),
     '(allow file-write-data (literal "/dev/null"))',
     '(allow file-ioctl (literal "/dev/null"))',
   ];

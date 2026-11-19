@@ -11,7 +11,10 @@ import { GLOBAL_LOCK, withPathLocks } from './locks.ts';
 
 const PATH_PARAM = { type: 'string', description: '相对工作目录的路径' };
 
-/** 它本身不碰文件系统；子 agent 的写操作会走同一套授权与快照 */
+/**
+ * 派发本身不碰文件系统，也不单独弹授权（子 agent 内部的写操作照常询问）。
+ * 但它可能读写任何文件，因此在合批里是屏障、执行时占全局锁——见 isWriteBarrier。
+ */
 export const SUBAGENT_TOOL: ToolDefinition = {
   name: 'spawn_agent',
   description:
@@ -207,6 +210,14 @@ const HANDLERS: Record<string, Handler> = {
 
 export function isReadOnlyTool(name: string): boolean {
   return TOOL_DEFINITIONS.find((t) => t.name === name)?.readOnly ?? false;
+}
+
+/**
+ * 合批屏障：写类工具，以及「声明只读但可能改文件」的 spawn_agent。
+ * 子 agent 派发本身免授权，但不能与同批只读调用并发——它随时可能写文件。
+ */
+export function isWriteBarrier(name: string): boolean {
+  return !isReadOnlyTool(name) || name === 'spawn_agent';
 }
 
 /** 这次调用需要占用哪些锁；只读工具不占锁，所以能并行 */

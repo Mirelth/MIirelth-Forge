@@ -23,17 +23,23 @@ export class Screen {
   private previous: string[] = [];
   private started = false;
 
-  start(): void {
-    // 备用屏 + 隐藏光标 + 括号粘贴 + 鼠标（SGR 编码）
+  private mouseEnabled = false;
+
+  /** legacyConsole=true（Windows 传统 conhost）时不开鼠标捕获：conhost 不支持 SGR 鼠标，开了只会往输入里灌乱码 */
+  start(legacyConsole = false): void {
+    // 备用屏 + 隐藏光标 + 括号粘贴
     process.stdout.write('\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H');
-    process.stdout.write('\x1b[?2004h\x1b[?1000h\x1b[?1006h');
+    process.stdout.write('\x1b[?2004h');
+    this.mouseEnabled = !legacyConsole;
+    if (this.mouseEnabled) process.stdout.write('\x1b[?1000h\x1b[?1006h');
     this.started = true;
   }
 
   stop(): void {
     if (!this.started) return;
     this.started = false;
-    process.stdout.write('\x1b[?1000l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[?1049l');
+    if (this.mouseEnabled) process.stdout.write('\x1b[?1000l\x1b[?1006l');
+    process.stdout.write('\x1b[?2004l\x1b[?25h\x1b[?1049l');
   }
 
   get running(): boolean {

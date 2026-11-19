@@ -111,15 +111,17 @@ export class McpRegistry {
     state.lastRestartAt = now;
     const delay = 1000 * 2 ** (state.restarts.length - 1);
     await new Promise((resolve) => setTimeout(resolve, delay));
+    await state.client.close().catch(() => {});
+    const client = new McpClient(state.name, state.config);
     try {
-      await state.client.close();
-      const client = new McpClient(state.name, state.config);
       await client.connect();
       const tools = await client.listTools();
       state.client = client;
       state.tools = tools;
       return true;
     } catch {
+      // 新客户端握手/列表失败也要清理，否则每次重启失败都泄漏一个进程
+      await client.close().catch(() => {});
       return false;
     }
   }

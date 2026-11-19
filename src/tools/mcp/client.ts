@@ -31,6 +31,11 @@ export class McpClient {
   private buffer = '';
   private stderr = '';
   private closed = false;
+  /** 流式解码：chunk 边界可能劈开多字节 UTF-8 字符，不能逐块 toString */
+  private readonly stdoutDecoder = new TextDecoder('utf-8');
+  private readonly stderrDecoder = new TextDecoder('utf-8');
+  /** streamable HTTP 服务器在 initialize 响应里下发的会话 id，后续请求要带上 */
+  private sessionId: string | null = null;
 
   constructor(name: string, config: McpServerConfig) {
     this.name = name;
@@ -47,12 +52,18 @@ export class McpClient {
 
   async connect(): Promise<void> {
     if (this.config.command) this.startProcess();
-    await this.send('initialize', {
-      protocolVersion: PROTOCOL_VERSION,
-      capabilities: {},
-      clientInfo: { name: 'forge', version: '0.2.0' },
-    });
-    this.notify('notifications/initialized', {});
+    try {
+      await this.send('initialize', {
+        protocolVersion: PROTOCOL_VERSION,
+        capabilities: {},
+        clientInfo: { name: 'forge', version: '0.2.0' },
+      });
+      this.notify('notifications/initialized', {});
+    } catch (err) {
+      // 握手失败不能把已 spawn 的子进程留成孤儿
+      await this.close().catch(() => {});
+      throw err;
+    }
   }
 
   private startProcess(): void {
@@ -67,9 +78,9 @@ export class McpClient {
       shell: useShell,
     });
     this.child = child;
-    child.stdout?.on('data', (chunk: Buffer) => this.onData(chunk.toString()));
+    child.stdout?.on('data', (chunk: Buffer) => this.onData(this.stdoutDecoder.decode(chunk, { stream: true })));
     child.stderr?.on('data', (chunk: Buffer) => {
-      this.stderr = (this.stderr + chunk.toString()).slice(-STDERR_BUFFER);
+      this.stderr = (this.stderr + this.stderrDecoder.decode(chunk, { stream: true })).slice(-STDERR_BUFFER);
     });
     child.on('exit', (code) => {
       this.closed = true;
@@ -143,12 +154,16 @@ export class McpClient {
       headers: {
         'content-type': 'application/json',
         accept: 'application/json, text/event-stream',
+        ...(this.sessionId ? { 'mcp-session-id': this.sessionId } : {}),
         ...(this.config.headers ?? {}),
       },
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
     if (!res.ok) throw new Error(`MCP ${this.name} 请求失败 (HTTP ${res.status})`);
+    // streamable HTTP：initialize 响应带 Mcp-Session-Id，之后每个请求都要回传
+    const sessionHeader = res.headers.get('mcp-session-id');
+    if (sessionHeader) this.sessionId = sessionHeader;
     const contentType = res.headers.get('content-type') ?? '';
     if (!contentType.includes('text/event-stream')) {
       const json = (await res.json()) as JsonRpcResponse;

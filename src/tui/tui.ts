@@ -19,6 +19,7 @@ import { McpRegistry } from '../tools/mcp/registry.ts';
 import { Screen } from './screen.ts';
 import { renderMarkdown } from './markdown.ts';
 import { configWarning, describeConfig, printConfigTemplate, saveConfig } from '../config/config.ts';
+import { pendingProjectHooks, trustProjectHooks } from '../config/hooks.ts';
 import { PRESETS } from '../config/presets.ts';
 import {
   createSession,
@@ -95,6 +96,13 @@ export class TUI {
   private busy = false;
   private abort: AbortController | null = null;
   private confirmState: ConfirmState | null = null;
+  /** 并发授权请求排队：同时覆盖 confirmState 会让前一个 Promise 永不返回 */
+  private confirmQueue: ConfirmState[] = [];
+  /** 括号粘贴跨多个 keypress 分块时的缓冲 */
+  private pasting = false;
+  private pasteBuffer = '';
+  /** 本会话是否已就项目级 hooks 询问过信任（拒绝后不再反复弹） */
+  private hooksTrustAsked = false;
   private approval: ApprovalPolicy;
   private snapshots: SnapshotStore;
   private mcp: McpRegistry | null = null;
@@ -131,7 +139,9 @@ export class TUI {
   }
 
   start(): void {
-    this.screen.start();
+    // Windows 传统 conhost（无 WT_SESSION）不支持 SGR 鼠标捕获，降级不开鼠标
+    const legacyConsole = process.platform === 'win32' && !process.env.WT_SESSION;
+    this.screen.start(legacyConsole);
     this.started = true;
     readline.emitKeypressEvents(process.stdin);
     if (process.stdin.isTTY) process.stdin.setRawMode(true);
@@ -219,16 +229,47 @@ export class TUI {
     return lines;
   }
 
+  /** 粘贴缓冲：结束标记可能被劈在两个块里，尾部留 5 字符等下一块拼齐 */
+  private appendPaste(text: string): void {
+    const END = '\x1b[201~';
+    this.pasteBuffer += text;
+    const endAt = this.pasteBuffer.indexOf(END);
+    if (endAt >= 0) {
+      const body = this.pasteBuffer.slice(0, endAt);
+      this.pasting = false;
+      this.pasteBuffer = '';
+      this.insert(body.replace(/\r\n?/g, '\n'));
+      this.schedule();
+      return;
+    }
+    // 尚未收到结束标记：把可能是标记前缀的尾部留在缓冲里，其余先落输入
+    const keep = Math.min(END.length - 1, this.pasteBuffer.length);
+    let safe = this.pasteBuffer.length - keep;
+    // 尾部若真是 END 的前缀才保留，否则全部落输入
+    while (safe < this.pasteBuffer.length && !END.startsWith(this.pasteBuffer.slice(safe))) safe++;
+    const body = this.pasteBuffer.slice(0, safe);
+    this.pasteBuffer = this.pasteBuffer.slice(safe);
+    if (body) {
+      this.insert(body.replace(/\r\n?/g, '\n'));
+      this.schedule();
+    }
+  }
+
   private onKey = (str: string | undefined, rawKey: KeyInfo | undefined): void => {
     const key = rawKey ?? {};
     const name = key.name ?? '';
     const sequence = key.sequence ?? str ?? '';
 
-    // 括号粘贴：终端把整段粘贴包在 \x1b[200~ ... \x1b[201~ 里，一次性插入，不当成按键
+    // 括号粘贴：终端把整段粘贴包在 \x1b[200~ ... \x1b[201~ 里，一次性插入，不当成按键。
+    // 大段粘贴会被终端拆成多个 keypress：起始标记后进入缓冲，直到结束标记才落输入
+    if (this.pasting) {
+      this.appendPaste(sequence);
+      return;
+    }
     if (sequence.startsWith('\x1b[200~')) {
-      const body = sequence.replace(/^\x1b\[200~/, '').replace(/\x1b\[201~$/, '');
-      this.insert(body.replace(/\r\n?/g, '\n'));
-      this.schedule();
+      this.pasting = true;
+      this.pasteBuffer = '';
+      this.appendPaste(sequence.slice('\x1b[200~'.length));
       return;
     }
 
@@ -460,6 +501,25 @@ export class TUI {
 
   private async runPrompt(text: string): Promise<void> {
     if (this.busy) return;
+    // 项目级 hooks 来自仓库，可能执行任意命令：首次使用必须显式信任
+    if (!this.hooksTrustAsked) {
+      const pending = pendingProjectHooks(this.cfg);
+      if (pending) {
+        this.hooksTrustAsked = true;
+        const answer = await this.askConfirm({
+          name: 'hooks',
+          detail: '.forge/hooks.json',
+          preview: pending,
+          rule: '',
+        }, '项目钩子信任');
+        if (answer !== 'no') {
+          trustProjectHooks(this.cfg);
+          this.pushInfo('已信任本项目的 hooks 配置（内容变更后会再次询问）。');
+        } else {
+          this.pushInfo('未信任项目级 hooks，本次会话不会执行它们（可用 /hooks-trust 重新确认）。');
+        }
+      }
+    }
     this.busy = true;
     this.abort = new AbortController();
     if (this.mcpReady) await this.mcpReady;
@@ -513,14 +573,20 @@ export class TUI {
 
   private askConfirm(request: ApprovalRequest, label?: string): Promise<ApprovalAnswer> {
     return new Promise((resolve) => {
-      this.confirmState = { request, label, resolve };
+      const state: ConfirmState = { request, label, resolve };
+      if (this.confirmState) {
+        // 已有授权框在等：排队，答完上一个再弹下一个，谁的 Promise 都不会被丢下
+        this.confirmQueue.push(state);
+        return;
+      }
+      this.confirmState = state;
       this.schedule();
     });
   }
 
   private resolveConfirm(answer: ApprovalAnswer): void {
     const state = this.confirmState;
-    this.confirmState = null;
+    this.confirmState = this.confirmQueue.shift() ?? null;
     state?.resolve(answer);
     this.status = '';
     this.schedule();
@@ -661,6 +727,21 @@ export class TUI {
         const message = this.snapshots.restore(target);
         this.pushInfo(message);
         this.viewDirty = true;
+        return;
+      }
+      case 'hooks-trust': {
+        const pending = pendingProjectHooks(this.cfg);
+        if (!pending) {
+          this.pushInfo('没有待信任的项目级 hooks（不存在配置，或当前内容已被信任）。');
+          return;
+        }
+        const answer = await this.askConfirm({ name: 'hooks', detail: '.forge/hooks.json', preview: pending, rule: '' }, '项目钩子信任');
+        if (answer !== 'no' && trustProjectHooks(this.cfg)) {
+          this.hooksTrustAsked = true;
+          this.pushInfo('已信任本项目的 hooks 配置（内容变更后会再次询问）。');
+        } else {
+          this.pushInfo('未信任项目级 hooks，不会执行它们。');
+        }
         return;
       }
       case 'mcp': {
@@ -880,13 +961,15 @@ export class TUI {
     if (this.confirmState) {
       const { request, label } = this.confirmState;
       const who = label ? `${label} ` : '';
+      const queued = this.confirmQueue.length > 0 ? `（还有 ${this.confirmQueue.length} 个请求排队）` : '';
       const lines: ViewLine[] = [
-        { text: `  ⚠ ${who}需要授权：${request.name}  ${truncate(request.detail, Math.max(12, cols - 30 - who.length))}`, style: ANSI.yellow + ANSI.bold },
+        { text: `  ⚠ ${who}需要授权：${request.name}  ${truncate(request.detail, Math.max(12, cols - 30 - who.length))}${queued}`, style: ANSI.yellow + ANSI.bold },
       ];
       for (const line of request.preview.split('\n').slice(0, 3)) {
         lines.push({ text: '  │ ' + truncate(line, Math.max(12, cols - 8)), style: ANSI.gray });
       }
-      lines.push({ text: `  y 允许 / n 拒绝 / a 本会话允许 ${request.rule} / Esc 拒绝`, style: ANSI.yellow });
+      const always = request.rule ? `a 本会话允许 ${request.rule}` : 'a 仅允许这一次（复合命令/越界路径不记忆规则）';
+      lines.push({ text: `  y 允许 / n 拒绝 / ${always} / Esc 拒绝`, style: ANSI.yellow });
       return lines;
     }
     if (this.busy) {

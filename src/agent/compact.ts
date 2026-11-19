@@ -24,14 +24,26 @@ export async function compactSession(ctx: AgentContext): Promise<string> {
   const transcript = older
     .map((m) => `[${m.role}${m.toolName ? ':' + m.toolName : ''}] ${shorten(m.content, 1200)}`)
     .join('\n');
-  const summary = await complete({
-    cfg,
-    systemPrompt: '你是上下文压缩助手。用中文写一份紧凑、信息完整的摘要：包含用户目标、已做出的代码改动、涉及的文件、运行过的命令与结果、尚未解决的问题和下一步。不要寒暄，不要编造。',
-    messages: [makeMessage('user', `请压缩以下对话记录：\n\n${transcript.slice(0, 40_000)}`)],
-    tools: [],
-    signal: ctx.signal,
-  });
-  const summaryMessage = makeMessage('user', `<context-summary>\n${summary || '（摘要生成失败，保留原对话）'}\n</context-summary>\n以上是之前对话的摘要，请据此继续。`);
+  let summary = '';
+  try {
+    summary = await complete({
+      cfg,
+      systemPrompt: '你是上下文压缩助手。用中文写一份紧凑、信息完整的摘要：包含用户目标、已做出的代码改动、涉及的文件、运行过的命令与结果、尚未解决的问题和下一步。不要寒暄，不要编造。',
+      messages: [makeMessage('user', `请压缩以下对话记录：\n\n${transcript.slice(0, 40_000)}`)],
+      tools: [],
+      signal: ctx.signal,
+    });
+  } catch (err) {
+    if (ctx.signal?.aborted) throw err;
+    // 摘要请求失败不能把历史丢了：保留原对话，让上层的预算检查给出可读错误
+    ctx.emit({ type: 'status', text: '摘要生成失败，保留原对话' });
+    return `摘要生成失败（${err instanceof Error ? err.message : String(err)}），未压缩，原对话完整保留。`;
+  }
+  if (!summary.trim()) {
+    ctx.emit({ type: 'status', text: '摘要为空，保留原对话' });
+    return '摘要生成结果为空，未压缩，原对话完整保留。';
+  }
+  const summaryMessage = makeMessage('user', `<context-summary>\n${summary}\n</context-summary>\n以上是之前对话的摘要，请据此继续。`);
   session.messages = [summaryMessage, ...session.messages.slice(cut)];
   ctx.emit({ type: 'status', text: '上下文已压缩' });
   ctx.onSave?.();

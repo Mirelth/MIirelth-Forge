@@ -10,7 +10,7 @@ import type {
   ToolResult,
 } from '../types.ts';
 import { streamChat } from '../llm/index.ts';
-import { TOOL_DEFINITIONS, executeTool, isReadOnlyTool } from '../tools/index.ts';
+import { TOOL_DEFINITIONS, executeTool, isReadOnlyTool, isWriteBarrier } from '../tools/index.ts';
 import { ApprovalPolicy, buildApprovalRequest, ruleFor } from './approval.ts';
 import { compactSession } from './compact.ts';
 import { checkBudget, contextBudget, estimateMessagesTokens, estimateTokens } from './tokens.ts';
@@ -87,7 +87,7 @@ export function batchToolCalls(calls: ToolCall[]): ToolCall[][] {
   const batches: ToolCall[][] = [];
   let reads: ToolCall[] = [];
   for (const call of calls) {
-    if (isReadOnlyTool(call.name)) {
+    if (!isWriteBarrier(call.name)) {
       reads.push(call);
       continue;
     }
@@ -155,27 +155,35 @@ export async function runTurn(userText: string, ctx: AgentContext): Promise<void
         ? TOOL_DEFINITIONS
         : TOOL_DEFINITIONS.filter((tool) => tool.name !== 'spawn_agent');
       const availableTools = [...baseTools, ...(ctx.mcp?.toolDefinitions() ?? [])];
-      for await (const event of streamChat({
-        cfg,
-        systemPrompt,
-        messages: session.messages.slice(0, -1),
-        tools: availableTools,
-        signal: ctx.signal,
-        onRetry: (attempt, max, reason) => ctx.emit({ type: 'status', text: `重试 (${attempt}/${max})：${reason}` }),
-      })) {
-        if (event.type === 'text') {
-          assistant.content += event.delta;
-          ctx.emit({ type: 'delta', id: assistant.id, text: event.delta });
-        } else if (event.type === 'tool_call') {
-          pending.push(event.call);
-        } else if (event.type === 'usage') {
-          session.usage.input += event.usage.input;
-          session.usage.output += event.usage.output;
-          ctx.emit({ type: 'usage', usage: session.usage });
-        } else if (event.type === 'done') {
-          // 工具循环由 pending 决定，但 finish_reason 要留下来判断是否被截断
-          finishReason = event.finishReason;
+      try {
+        for await (const event of streamChat({
+          cfg,
+          systemPrompt,
+          messages: session.messages.slice(0, -1),
+          tools: availableTools,
+          signal: ctx.signal,
+          onRetry: (attempt, max, reason) => ctx.emit({ type: 'status', text: `重试 (${attempt}/${max})：${reason}` }),
+        })) {
+          if (event.type === 'text') {
+            assistant.content += event.delta;
+            ctx.emit({ type: 'delta', id: assistant.id, text: event.delta });
+          } else if (event.type === 'tool_call') {
+            pending.push(event.call);
+          } else if (event.type === 'usage') {
+            session.usage.input += event.usage.input;
+            session.usage.output += event.usage.output;
+            ctx.emit({ type: 'usage', usage: session.usage });
+          } else if (event.type === 'done') {
+            // 工具循环由 pending 决定，但 finish_reason 要留下来判断是否被截断
+            finishReason = event.finishReason;
+          }
         }
+      } catch (err) {
+        // 流中途断开：把这条消息收尾成错误/取消，不留永远的 streaming 状态
+        assistant.status = ctx.signal?.aborted ? 'cancelled' : 'error';
+        assistant.toolCalls = undefined;
+        update(ctx, assistant);
+        throw err;
       }
       assistant.status = 'done';
       assistant.toolCalls = pending.length ? pending : undefined;
@@ -230,7 +238,11 @@ export async function runTurn(userText: string, ctx: AgentContext): Promise<void
         if (ctx.approval.needs(call.name, call.args, readOnly)) {
           ctx.emit({ type: 'status', text: `等待授权：${call.name}` });
           const answer = await ctx.confirm(buildApprovalRequest(call.name, call.args));
-          if (answer === 'always') ctx.approval.remember(ruleFor(call.name, call.args));
+          if (answer === 'always') {
+            const rule = ruleFor(call.name, call.args);
+            if (rule) ctx.approval.remember(rule);
+            else ctx.emit({ type: 'status', text: '此调用含复合命令或越界路径，没有可记忆的规则，下次仍会询问' });
+          }
           if (answer === 'no') {
             toolMessage.content = '用户拒绝了此工具调用。不要假定它已执行，请换一种方式或直接说明。';
             toolMessage.status = 'denied';
@@ -257,6 +269,8 @@ export async function runTurn(userText: string, ctx: AgentContext): Promise<void
         update(ctx, toolMessage);
         let result: ToolResult;
         if (call.name === 'spawn_agent' && ctx.subagents) {
+          // 子 agent 内部的文件写/命令各自走路径锁与全局锁（与主循环共用同一组锁），
+          // 派发本身不再包全局锁——否则多个子 agent 会被串成一条，失去并行意义
           result = await ctx.subagents.spawn(typeof call.args.task === 'string' ? call.args.task : '');
         } else if (call.name.startsWith('mcp__') && ctx.mcp) {
           // 外部工具可能碰任何文件，占全局锁与 bash 互斥

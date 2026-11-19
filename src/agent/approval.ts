@@ -46,13 +46,43 @@ function commandSubject(args: Record<string, unknown>): string {
 }
 
 /**
+ * 含 shell 控制字符/替换的命令不参与模式化记忆：`git status; rm -rf .`
+ * 的前缀与 `git status` 相同，靠 glob 无法区分。这类命令永远逐条询问。
+ * 引号内的字符不触发（`grep "a;b"` 仍是单条命令）。
+ */
+export function hasShellOperators(command: string): boolean {
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i];
+    if (c === '\\' && quote !== "'") {
+      i++;
+      continue;
+    }
+    if (quote) {
+      if (c === quote) quote = null;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      quote = c;
+      continue;
+    }
+    if (';|&<>`'.includes(c)) return true;
+    if (c === '$' && command[i + 1] === '(') return true;
+    if (c === '\n' || c === '\r') return true;
+  }
+  return false;
+}
+
+/**
  * bash 的规则取「首词 + 子命令」：`git status --short` → `git status*`，
  * 首词后面直接是选项时退化为「首词 + *」：`ls -la` → `ls*`。
  * 展示给用户的就是最终生效的模式，不存在隐藏的扩大。
+ * 复合命令没有可安全记忆的前缀，返回 null（按 a 也不会放行后续同类命令）。
  */
-function bashPattern(subject: string): string {
+function bashPattern(subject: string): string | null {
+  if (hasShellOperators(subject)) return null;
   const tokens = subject.split(' ').filter(Boolean);
-  if (tokens.length === 0) return '*';
+  if (tokens.length === 0) return null;
   const head = tokens[0];
   const second = tokens[1];
   if (second && !second.startsWith('-')) return `${head} ${second}*`;
@@ -61,8 +91,11 @@ function bashPattern(subject: string): string {
 
 function writeSubject(args: Record<string, unknown>): string {
   const raw = typeof args.path === 'string' ? args.path : '';
-  const normalized = raw.split(path.sep).join('/').replace(/^\.\//, '').replace(/\/+$/, '');
-  return normalized;
+  const unified = raw.split(path.sep).join('/');
+  // 先按 posix 语义消掉 `.` 与 `..`：`src/../other/f` 实际指向 other/f，
+  // 不归一化就会匹配上 write:src/** 越出授权目录
+  const normalized = path.posix.normalize(unified).replace(/^\.\//, '').replace(/\/+$/, '');
+  return normalized === '.' ? '' : normalized;
 }
 
 function writePattern(subject: string): string {
@@ -74,15 +107,17 @@ function writePattern(subject: string): string {
 
 const WRITE_TOOLS = new Set(['write_file', 'edit_file', 'apply_patch']);
 
-/** 为一次工具调用推导出「按 a 之后会被记住」的那条规则 */
-export function ruleFor(name: string, args: Record<string, unknown>): ApprovalRule {
+/** 为一次工具调用推导出「按 a 之后会被记住」的那条规则；null 表示这次没有可记忆的规则 */
+export function ruleFor(name: string, args: Record<string, unknown>): ApprovalRule | null {
   if (name === 'bash') {
-    const subject = commandSubject(args);
-    const pattern = bashPattern(subject);
+    const pattern = bashPattern(commandSubject(args));
+    if (!pattern) return null;
     return { tool: name, pattern, label: `bash:${pattern}` };
   }
   if (WRITE_TOOLS.has(name)) {
     const subject = writeSubject(args);
+    // 逃出工作目录的路径不生成规则，避免把越界路径记成授权
+    if (subject === '..' || subject.startsWith('../') || path.posix.isAbsolute(subject)) return null;
     const pattern = writePattern(subject);
     return { tool: 'write', pattern, label: `write:${pattern}` };
   }
@@ -99,6 +134,7 @@ export function parseRule(text: string): ApprovalRule | null {
   const index = raw.indexOf(':');
   if (index <= 0) {
     const pattern = bashPattern(normalizeSpaces(raw));
+    if (!pattern) return null;
     return { tool: 'bash', pattern, label: `bash:${pattern}` };
   }
   const tool = raw.slice(0, index).trim();
@@ -147,6 +183,9 @@ export class ApprovalPolicy {
 
   matches(name: string, args: Record<string, unknown>): boolean {
     const subject = subjectFor(name, args);
+    // 复合命令与越界/绝对路径没有可安全比对的主体，规则一律不适用
+    if (name === 'bash' && hasShellOperators(subject)) return false;
+    if (WRITE_TOOLS.has(name) && (subject === '..' || subject.startsWith('../') || path.posix.isAbsolute(subject))) return false;
     return this.rules.some((r) => ruleToolMatches(r.tool, name) && globMatch(r.pattern, subject));
   }
 
@@ -180,22 +219,22 @@ function previewLines(text: string, max = 14): string {
 
 /** 构造授权提示：展示将执行的内容、预览，以及按 a 会记住的规则 */
 export function buildApprovalRequest(name: string, args: Record<string, unknown>): ApprovalRequest {
-  const rule = ruleFor(name, args);
+  const rule = ruleFor(name, args)?.label ?? '';
   if (name === 'bash') {
     const command = str(args, 'command');
-    return { name, detail: command, preview: `$ ${command}`, rule: rule.label };
+    return { name, detail: command, preview: `$ ${command}`, rule };
   }
   const file = str(args, 'path', '(未指定路径)');
   if (name === 'write_file') {
-    return { name, detail: file, preview: previewLines('+ ' + str(args, 'content').split('\n').join('\n+ '), 16), rule: rule.label };
+    return { name, detail: file, preview: previewLines('+ ' + str(args, 'content').split('\n').join('\n+ '), 16), rule };
   }
   if (name === 'edit_file') {
     const oldText = str(args, 'old_str').split('\n').map((l) => '- ' + l).join('\n');
     const newText = str(args, 'new_str').split('\n').map((l) => '+ ' + l).join('\n');
-    return { name, detail: file, preview: previewLines(oldText + '\n' + newText), rule: rule.label };
+    return { name, detail: file, preview: previewLines(oldText + '\n' + newText), rule };
   }
   if (name === 'apply_patch') {
-    return { name, detail: file || 'patch', preview: previewLines(str(args, 'patch'), 16), rule: rule.label };
+    return { name, detail: file || 'patch', preview: previewLines(str(args, 'patch'), 16), rule };
   }
-  return { name, detail: file, preview: '', rule: rule.label };
+  return { name, detail: file, preview: '', rule };
 }

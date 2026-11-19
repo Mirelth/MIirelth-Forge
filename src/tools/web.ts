@@ -6,9 +6,52 @@ const MAX_BYTES = 200_000;
 const TIMEOUT_MS = 10_000;
 const MAX_REDIRECTS = 5;
 
-const BLOCKED_HOST = /^(localhost|.*\.local|.*\.internal|0\.0\.0\.0)$/i;
-const BLOCKED_IPV4 = /^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)/;
-const BLOCKED_IPV6 = /^(::1|::$|f[cd][0-9a-f]{2}:|fe[89ab][0-9a-f]:)/i;
+const BLOCKED_HOST = /^(localhost|.*\.local|.*\.internal)$/i;
+const BLOCKED_IPV4 = /^(0\.|127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)/;
+const BLOCKED_IPV6 = /^(::1$|::$|f[cd][0-9a-f]{2}:|fe[89ab][0-9a-f]:)/i;
+
+/** 特殊用途网段：CGNAT(100.64/10)、IETF 协议保留(192.0.0/24)、基准测试(198.18/15)、组播与保留(224+/240+) */
+function inSpecialRange(v4: string): boolean {
+  const parts = v4.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return false;
+  const [a, b] = parts;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 192 && b === 0 && parts[2] === 0) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+/** 把 IPv6 字面量展开成 8 组 16 位值；不是合法 IPv6 返回 null */
+function expandIPv6(host: string): number[] | null {
+  let text = host;
+  // 结尾内嵌 IPv4（::ffff:1.2.3.4）先转成两组十六进制
+  const embedded = text.match(/^(.*:)(\d{1,3}(?:\.\d{1,3}){3})$/);
+  if (embedded) {
+    const nums = embedded[2].split('.').map(Number);
+    if (nums.some((n) => !Number.isFinite(n) || n > 255)) return null;
+    text = `${embedded[1]}${((nums[0] << 8) | nums[1]).toString(16)}:${((nums[2] << 8) | nums[3]).toString(16)}`;
+  }
+  const double = text.split('::');
+  if (double.length > 2) return null;
+  const parseGroups = (s: string): number[] | null => {
+    if (!s) return [];
+    const out: number[] = [];
+    for (const g of s.split(':')) {
+      if (!/^[0-9a-f]{1,4}$/i.test(g)) return null;
+      out.push(parseInt(g, 16));
+    }
+    return out;
+  };
+  const head = parseGroups(double[0]);
+  if (!head) return null;
+  if (double.length === 1) return head.length === 8 ? head : null;
+  const tail = parseGroups(double[1]);
+  if (!tail) return null;
+  const fill = 8 - head.length - tail.length;
+  if (fill < 1) return null;
+  return [...head, ...Array<number>(fill).fill(0), ...tail];
+}
 
 /**
  * 把非常规 IPv4 写法（纯整数、十六进制、八进制、1~3 段简写）按 inet_aton 语义
@@ -60,10 +103,24 @@ export function isBlockedHost(hostname: string): boolean {
     const v4 = mappedToV4(mapped[1]);
     if (v4) return isBlockedHost(v4);
   }
-  if (host.includes(':')) return BLOCKED_IPV6.test(host);
+  if (host.includes(':')) {
+    if (BLOCKED_IPV6.test(host)) return true;
+    // 全展开写法（0:0:0:0:0:ffff:7f00:1）不匹配上面的短前缀，按 8 组展开后再判映射/翻译地址
+    const groups = expandIPv6(host);
+    if (groups) {
+      const isMapped = groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff;
+      const isTranslated = groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0 && groups[4] === 0xffff;
+      if (isMapped || isTranslated) {
+        const hi = groups[6];
+        const lo = groups[7];
+        return isBlockedHost([(hi >> 8) & 255, hi & 255, (lo >> 8) & 255, lo & 255].join('.'));
+      }
+    }
+    return false;
+  }
   const loose = looseIPv4(host);
-  if (loose) return isBlockedHost(loose);
-  return BLOCKED_IPV4.test(host);
+  const v4 = loose ?? host;
+  return BLOCKED_IPV4.test(v4) || inSpecialRange(v4);
 }
 
 /**
@@ -183,9 +240,32 @@ export async function webFetchTool(args: Record<string, unknown>): Promise<ToolR
   if (!res.ok) return { ok: false, output: `抓取失败 (HTTP ${res.status} ${res.statusText})：${current.href}` };
 
   const contentType = res.headers.get('content-type') ?? '';
-  const buffer = await res.arrayBuffer();
-  const truncated = buffer.byteLength > MAX_BYTES;
-  const body = new TextDecoder('utf-8', { fatal: false }).decode(buffer.slice(0, MAX_BYTES));
+  // 流式读取并限额：超大响应不再整体下载进内存，读体途中的超时/断连也走统一错误路径
+  let buffer: Buffer;
+  let truncated = false;
+  try {
+    const reader = res.body?.getReader();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    if (reader) {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        chunks.push(Buffer.from(value));
+        total += value.byteLength;
+        if (total > MAX_BYTES) {
+          truncated = true;
+          await reader.cancel().catch(() => {});
+          break;
+        }
+      }
+    }
+    buffer = Buffer.concat(chunks);
+  } catch (err) {
+    return { ok: false, output: `读取响应失败：${err instanceof Error ? err.message : String(err)}` };
+  }
+  const body = new TextDecoder('utf-8', { fatal: false }).decode(buffer.subarray(0, MAX_BYTES));
   const text = /html|xml/i.test(contentType) ? htmlToText(body) : body.trim();
 
   return {

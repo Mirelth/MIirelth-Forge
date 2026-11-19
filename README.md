@@ -41,7 +41,7 @@ forge --base-url http://localhost:8000/v1 --model my-model
 
 # 4. 单次执行，结果进管道
 forge run "解释一下这个仓库的结构" | less
-echo "找出所有 TODO" | forge -p
+echo "找出所有 TODO" | forge -p        # -p 不带问题文本时从 stdin 读
 ```
 
 第一次运行会在 `~/.forge/` 下创建 `config.json` 与 `sessions/`。密钥**只从环境变量读取**，不写入配置文件。
@@ -169,7 +169,8 @@ description: 按团队规范做代码审查，输出按严重程度排序的问�
 - 钩子进程从 stdin 收到 `{ event, tool, args, cwd, result? }` JSON。
 - `PreToolUse` 退出码非 0 → **拦截**该调用，输出作为原因反馈给模型（不建快照、不执行）。
 - `PostToolUse` 只通知不拦截，stdout 作为附注给模型（例如自动 lint 反馈）。
-- `matcher` 是工具名正则，缺省匹配全部；每个钩子默认 10s 超时。
+- `matcher` 是工具名正则，缺省匹配全部；每个钩子默认 10s 超时，超时会终止整棵进程树。
+- **项目级配置需要显式信任**：`.forge/hooks.json` 来自仓库本身，首次使用时 TUI 会列出全部钩子命令请用户确认（或 `/hooks-trust`）；内容变更后信任自动失效。未信任的项目级钩子不执行，只附注说明。全局 `~/.forge/hooks.json` 是用户自己写的，不需要信任流程。
 
 ## LSP 诊断
 
@@ -197,6 +198,8 @@ description: 按团队规范做代码审查，输出按严重程度排序的问�
 
 授权框会显示按 `a` 会记住什么。`/allow` 查看或手动新增规则，`/deny` 撤销。规则只活在会话内。
 
+两类调用**不参与模式化记忆**，永远逐条询问：含 shell 操作符的复合命令（`git status; rm -rf .`、管道、重定向、命令替换——引号内的字符不算），以及归一化后越出工作目录的路径（`src/../other/f` 会先按 `..` 归一化再比对，不会匹配 `write:src/**`）。
+
 ## 撤销与快照
 
 写文件、改文件、执行非只读命令之前，Forge 会在 `refs/forge/checkpoints/<N>` 建一个快照。它只碰 `.git` 内部：
@@ -212,8 +215,8 @@ $ git log --oneline
   37bfd8a Initial commit      ← 你的历史干净
 ```
 
-- `/checkpoints` 列出本会话的快照，`/undo <编号>` 回到任意一个。
-- 非 git 目录降级为文件拷贝（`<数据目录>/checkpoints/<会话>/<编号>/`）。
+- `/checkpoints` 列出本会话的快照，`/undo <编号>` 回到任意一个。每次写入前各建一个快照，不做秒级合并，`/undo` 一次只回滚一次写入。
+- 非 git 目录降级为文件拷贝（`<数据目录>/checkpoints/<会话>/<编号>/`），并记录完整文件清单：恢复时只删除「快照时刻不存在」的新增文件，因体积（>2MB）或数量（>5000）被跳过拷贝的既有文件绝不误删。
 - `node_modules`、`dist`、`build` 这类目录永远不会被删除。
 
 ## MCP
@@ -278,7 +281,7 @@ $ git log --oneline
 
 ## 命令
 
-`/help`、`/commands`、`/new`、`/clear`、`/sessions`、`/resume [id]`、`/compact`、`/cost`、`/allow [规则]`、`/deny <规则>`、`/undo [编号]`、`/checkpoints`、`/mcp`、`/model [名称]`、`/provider <名称>`、`/config`、`/init`、`/diff`、`/export [文件]`、`/reload`、`/!<命令>`、`/quit`。
+`/help`、`/commands`、`/new`、`/clear`、`/sessions`、`/resume [id]`、`/compact`、`/cost`、`/allow [规则]`、`/deny <规则>`、`/undo [编号]`、`/checkpoints`、`/mcp`、`/hooks-trust`、`/model [名称]`、`/provider <名称>`、`/config`、`/init`、`/diff`、`/export [文件]`、`/reload`、`/!<命令>`、`/quit`。
 
 ### 自定义 `/` 命令
 
@@ -324,11 +327,13 @@ src/
 ## 开发与验证
 
 ```bash
-npm run check        # 离线自检（源码），156 项，不需要网络或密钥
+npm run check        # 离线自检（源码），186 项起（按平台浮动），不需要网络或密钥
 npm run typecheck    # tsc --noEmit
 npm run build        # 编译到 dist/
 npm run check:dist   # 对编译产物跑同一套自检
 ```
+
+自检项数按平台略有浮动（Windows 186 项；macOS / 装有 bwrap 的 Linux 会多出符号链接与 OS 沙箱实测项）。git 快照与网络模拟等高风险段各自隔离异常，单段失败不会静默跳过其余检查。
 
 自检覆盖：CJK 宽度与折行、路径沙箱（越界与符号链接逃逸）、编辑策略（模糊匹配 / 多重匹配 / `apply_patch` 多 hunk 与失败不落盘）、快照与恢复（git 与非 git 两条路径）、三家协议的 SSE 拼装与 `cache_control`、退避重试、模式化授权、并行合批与写锁、子 agent 隔离与并发上限、MCP 握手/调用/崩溃重启、`web_fetch` 的内网阻断（含非常规 IP 写法、IPv6 映射地址、重定向逐跳校验、DNS 解析校验）与 HTML 转文本、token 预算与步数上限、Markdown/高亮/增量重绘、OS 沙箱（可用平台实测越界写入被拒，不可用平台诚实降级）、hooks 拦截与附注、`web_search` 的 DDG/Bing 结果解析、LSP 诊断的降级与沙箱约束、skills 加载/覆盖/渐进披露/资源读取与越界防护。快照与自检的 git 调用固定 `core.autocrlf=false` 等配置，不受用户全局 git 配置影响。
 
@@ -344,8 +349,10 @@ CI 在 Ubuntu / macOS / Windows × Node 20 / 22 / 24 上跑 `typecheck + build +
 - 授权规则只在会话内有效，不落盘。
 - `web_fetch` 会在请求前解析域名的全部 A/AAAA 记录并拒绝内网结果，但解析与实际连接之间仍有理论上的 TOCTOU 窗口（DNS rebinding 极速切换），彻底防住需要自定义连接器锁定已校验 IP。
 - 语法高亮不是完整词法分析，多行字符串里的插值会当普通文本。
-- `bash` 的非只读命令一律先建快照；在超大仓库上连续执行会明显变慢（只读命令有白名单跳过）。
-- Windows 支持以 CI 矩阵（ubuntu / macos / windows × Node 20 / 22 / 24）跑通自检为准，没有做人工 TUI 手感验证。
+- `bash` 的非只读命令一律先建快照；在超大仓库上连续执行会明显变慢。只读白名单只覆盖明确无副作用的形式：带重定向/管道/命令替换、`find -delete`、`git config/remote`、`git branch -D` 等可写形式一律建快照。
+- `edit_file` / `apply_patch` 兼容 CRLF 文件：LF 形式的匹配串会先归一化再匹配，写回保持原换行风格。`apply_patch` 落盘中途 IO 失败会回滚已写入的文件。
+- 并发授权请求会排队逐个弹出，不会互相覆盖。
+- Windows 支持以 CI 矩阵（ubuntu / macos / windows × Node 20 / 22 / 24）跑通自检为准，没有做人工 TUI 手感验证。传统 conhost（非 Windows Terminal）下自动关闭鼠标捕获，滚轮不可用，用 PageUp/PageDown 滚动。
 
 ## 许可证
 

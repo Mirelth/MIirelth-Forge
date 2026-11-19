@@ -117,10 +117,19 @@ export class SubagentPool implements SubagentRunner {
 
     try {
       await runTurn(task, ctx);
-      activity.status = 'done';
-      activity.result = truncate(lastAssistantText(child), 200);
+      // runTurn 把错误吞成 info 消息：这里检查子会话里的错误痕迹，失败不能报成功
+      const errors = child.messages.filter((m) => m.role === 'info' && m.content.startsWith('错误：'));
       const text = lastAssistantText(child);
-      return { ok: true, output: text.slice(0, RESULT_LIMIT) || '（子 agent 没有给出最终答复）' };
+      if (errors.length > 0 && !text) {
+        const message = errors.map((m) => m.content).join('\n');
+        activity.status = 'error';
+        activity.result = truncate(message, 200);
+        return { ok: false, output: `子 agent 执行失败：${message}`.slice(0, RESULT_LIMIT) };
+      }
+      activity.status = 'done';
+      activity.result = truncate(text, 200);
+      const suffix = errors.length > 0 ? `\n\n[注意] 子 agent 过程中出现过错误：\n${errors.map((m) => m.content).join('\n')}` : '';
+      return { ok: true, output: (text.slice(0, RESULT_LIMIT) || '（子 agent 没有给出最终答复）') + suffix };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       activity.status = 'error';

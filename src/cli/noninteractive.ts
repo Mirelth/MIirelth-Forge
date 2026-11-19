@@ -50,11 +50,9 @@ export async function runOnce(cfg: Config, session: Session, prompt: string): Pr
     snapshots: new SnapshotStore(cfg.cwd, cfg.dataDir, session.id),
     subagents: pool,
     mcp,
+    // never 模式（--yes）下 needs() 恒为 false，不会走到这里；
+    // 其余模式没有交互界面，一律拒绝并提示加 --yes
     confirm: async (request) => {
-      if (cfg.approval === 'never') {
-        process.stderr.write(`[auto-approved] ${request.name}: ${request.detail}\n`);
-        return 'yes';
-      }
       process.stderr.write(`[denied] 非交互模式拒绝 ${request.name}，需要自动授权请加 --yes\n`);
       return 'no';
     },

@@ -85,6 +85,29 @@ export function editFileTool(args: Record<string, unknown>, cfg: Config): ToolRe
     return { ok: true, output: `已修改 ${relativeDisplay(cfg.cwd, abs)}（替换 ${exact.length} 处）` };
   }
 
+  // CRLF 文件：模型给的 old_str 通常是 LF，精确匹配必失败。归一化后重试，写回保持 CRLF
+  if (exact.length === 0 && original.includes('\r\n') && !oldStr.includes('\r\n')) {
+    const lfOriginal = original.replace(/\r\n/g, '\n');
+    const lfExact = findExact(lfOriginal, oldStr);
+    if (lfExact.length === 1 || (lfExact.length > 1 && replaceAll)) {
+      const lfUpdated = replaceAll
+        ? lfOriginal.split(oldStr).join(newStr)
+        : lfOriginal.slice(0, lfExact[0]) + newStr + lfOriginal.slice(lfExact[0] + oldStr.length);
+      fs.writeFileSync(abs, lfUpdated.replace(/\n/g, '\r\n'), 'utf8');
+      return { ok: true, output: `已修改 ${relativeDisplay(cfg.cwd, abs)}（替换 ${lfExact.length} 处，保留 CRLF 换行）` };
+    }
+    if (lfExact.length > 1) {
+      const detail = lfExact
+        .slice(0, 5)
+        .map((offset) => `第 ${lineNumberAt(lfOriginal, offset)} 行：\n${contextAround(lfOriginal, offset, 1, 1)}`)
+        .join('\n\n');
+      return {
+        ok: false,
+        output: `old_str 在文件里出现 ${lfExact.length} 次，无法确定改哪一处。请把 old_str 写得更具体，或改用 apply_patch，或设置 replace_all=true。\n\n${detail}`,
+      };
+    }
+  }
+
   if (exact.length > 1) {
     const detail = exact
       .slice(0, 5)
@@ -103,7 +126,10 @@ export function editFileTool(args: Record<string, unknown>, cfg: Config): ToolRe
       output: `未找到 old_str（精确与忽略空白的模糊匹配都没有命中）。请先用 read_file 确认原文，注意缩进与换行。文件开头长这样：\n${contextAround(original, 0, 0, 4)}`,
     };
   }
-  const updated = original.slice(0, fuzzy.start) + newStr + original.slice(fuzzy.end);
+  let updated = original.slice(0, fuzzy.start) + newStr + original.slice(fuzzy.end);
+  // 原文件是 CRLF 而替换段是 LF 时，统一回 CRLF，不产生混合换行
+  const crlf = original.includes('\r\n') && !newStr.includes('\r\n');
+  if (crlf) updated = updated.replace(/\r\n/g, '\n').replace(/\n/g, '\r\n');
   fs.writeFileSync(abs, updated, 'utf8');
   return {
     ok: true,
@@ -153,17 +179,39 @@ export function applyPatchTool(args: Record<string, unknown>, cfg: Config): Tool
     staged.push({ abs, rel, content: result.content });
   }
 
-  const summary: string[] = [];
-  for (const item of staged) {
-    if (item.content === null) {
-      if (fs.existsSync(item.abs)) fs.rmSync(item.abs);
-      summary.push(`删除 ${item.rel}`);
-      continue;
+  // 落盘也要原子：逐个写之前先备份原文件（含删除项），任何一步 IO 失败就整体回滚，
+  // 不留「一半文件已改、另一半没改」的状态
+  interface Backup { abs: string; existed: boolean; data: Buffer | null }
+  const backups: Backup[] = [];
+  const rollback = (): void => {
+    for (const backup of backups.reverse()) {
+      try {
+        if (!backup.existed) {
+          fs.rmSync(backup.abs, { force: true });
+        } else if (backup.data) {
+          fs.mkdirSync(path.dirname(backup.abs), { recursive: true });
+          fs.writeFileSync(backup.abs, backup.data);
+        }
+      } catch { /* 回滚尽力而为 */ }
     }
-    const existed = fs.existsSync(item.abs);
-    fs.mkdirSync(path.dirname(item.abs), { recursive: true });
-    fs.writeFileSync(item.abs, item.content, 'utf8');
-    summary.push(`${existed ? '写入' : '创建'} ${item.rel}`);
+  };
+  const summary: string[] = [];
+  try {
+    for (const item of staged) {
+      const existed = fs.existsSync(item.abs);
+      backups.push({ abs: item.abs, existed, data: existed ? fs.readFileSync(item.abs) : null });
+      if (item.content === null) {
+        if (existed) fs.rmSync(item.abs);
+        summary.push(`删除 ${item.rel}`);
+        continue;
+      }
+      fs.mkdirSync(path.dirname(item.abs), { recursive: true });
+      fs.writeFileSync(item.abs, item.content, 'utf8');
+      summary.push(`${existed ? '写入' : '创建'} ${item.rel}`);
+    }
+  } catch (err) {
+    rollback();
+    return { ok: false, output: `写入中途失败，已回滚全部改动：${err instanceof Error ? err.message : String(err)}` };
   }
   return { ok: true, output: summary.join('\n') };
 }

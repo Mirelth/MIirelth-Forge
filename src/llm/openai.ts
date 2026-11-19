@@ -91,7 +91,7 @@ export async function* streamOpenAI(req: ChatRequest): AsyncGenerator<StreamEven
     if (err.status === 400) return null;
     throw err;
   });
-  if (!res) res = await request(req, true);
+  if (!res) res = await withRetry(() => request(req, true), retryOpts);
 
   let finishReason = 'stop';
   let usage: Usage | null = null;

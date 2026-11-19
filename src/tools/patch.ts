@@ -223,9 +223,13 @@ function fuzzyMatchesAt(fileLines: string[], index: number, block: string[]): bo
   return true;
 }
 
-/** 逐个 hunk 应用；任何一个 hunk 找不到落点就整体失败，不写半截文件 */
+/** 逐个 hunk 应用；任何一个 hunk 找不到落点就整体失败，不写半截文件。
+ * CRLF 文件先归一化成 LF 匹配，写回时恢复原换行风格，不产生混合换行。 */
 export function applyHunks(content: string, hunks: Hunk[]): ApplyResult {
-  const fileLines = content.split('\n');
+  const crlf = content.includes('\r\n');
+  const normalized = crlf ? content.replace(/\r\n/g, '\n') : content;
+  const restore = (text: string): string => (crlf ? text.replace(/\n/g, '\r\n') : text);
+  const fileLines = normalized.split('\n');
   const applied: number[] = [];
   let fuzzyUsed = false;
 
@@ -271,5 +275,5 @@ export function applyHunks(content: string, hunks: Hunk[]): ApplyResult {
     if (fuzzy) fuzzyUsed = true;
   }
 
-  return { ok: true, content: fileLines.join('\n'), lines: applied, fuzzy: fuzzyUsed };
+  return { ok: true, content: restore(fileLines.join('\n')), lines: applied, fuzzy: fuzzyUsed };
 }
