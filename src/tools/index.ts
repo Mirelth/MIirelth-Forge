@@ -3,7 +3,10 @@ import { resolveWithin } from '../util/paths.ts';
 import { applyPatchTool, editFileTool, listDirTool, readFileTool, writeFileTool } from './fs.ts';
 import { globTool, grepTool, repoMapTool } from './search.ts';
 import { webFetchTool } from './web.ts';
+import { webSearchTool } from './search_web.ts';
 import { bashTool } from './shell.ts';
+import { diagnosticsTool } from './lsp.ts';
+import { useSkillTool } from './skills.ts';
 import { GLOBAL_LOCK, withPathLocks } from './locks.ts';
 
 const PATH_PARAM = { type: 'string', description: '相对工作目录的路径' };
@@ -117,6 +120,19 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   },
   SUBAGENT_TOOL,
   {
+    name: 'use_skill',
+    description: '加载一个技能的完整指令。系统提示里列出了可用技能的名称与描述；任务匹配某个技能时，先调用它加载正文再动手。技能可附带脚本/模板等资源，用 resource 参数读取。',
+    readOnly: true,
+    parameters: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: '技能名（见系统提示中的技能清单）' },
+        resource: { type: 'string', description: '可选：技能附带资源的相对路径，读取该资源而不是正文' },
+      },
+      required: ['name'],
+    },
+  },
+  {
     name: 'web_fetch',
     description: '抓取一个 http/https URL 并转成纯文本（HTML 会去标签）。用于看文档、看 issue。内网与回环地址会被拒绝。',
     readOnly: true,
@@ -136,14 +152,35 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     },
   },
   {
+    name: 'web_search',
+    description: '搜索互联网，返回标题/链接/摘要列表。查文档、报错信息、最新资料时先用它，再用 web_fetch 读正文。默认 DuckDuckGo 免密钥；设置 BRAVE_API_KEY 或 BING_API_KEY 可换更好的后端。',
+    readOnly: true,
+    parameters: {
+      type: 'object',
+      properties: { query: { type: 'string', description: '搜索关键词' } },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'diagnostics',
+    description: '用语言服务器（LSP）检查一个文件的编译/类型错误，返回 行:列 [级别] 信息。改完代码用它快速验证，比跑完整构建省时间。需要本机装有对应语言服务器（typescript-language-server / pyright），缺失时会给出安装提示。',
+    readOnly: true,
+    parameters: {
+      type: 'object',
+      properties: { path: PATH_PARAM },
+      required: ['path'],
+    },
+  },
+  {
     name: 'bash',
-    description: '在工作目录中执行 shell 命令（用于测试、构建、git 状态等）。避免破坏性命令。',
+    description: '在工作目录中执行 shell 命令（用于测试、构建、git 状态等）。避免破坏性命令。平台支持时命令在 OS 级沙箱中运行：只能写工作目录与临时目录，默认断网；确需联网（装依赖、git push 等）时传 network=true。',
     readOnly: false,
     parameters: {
       type: 'object',
       properties: {
         command: { type: 'string', description: '要执行的命令' },
         timeout: { type: 'integer', description: '超时秒数，默认 120，最大 600' },
+        network: { type: 'boolean', description: '允许该命令访问网络（默认 false）。仅在确实需要联网时使用' },
       },
       required: ['command'],
     },
@@ -162,6 +199,9 @@ const HANDLERS: Record<string, Handler> = {
   grep: grepTool,
   repo_map: repoMapTool,
   web_fetch: webFetchTool,
+  web_search: webSearchTool,
+  diagnostics: diagnosticsTool,
+  use_skill: useSkillTool,
   bash: bashTool,
 };
 

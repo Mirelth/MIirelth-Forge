@@ -54,6 +54,10 @@ export interface Config {
   systemPromptExtra: string;
   dataDir: string;
   cwd: string;
+  /** bash 命令是否包进 OS 级沙箱（机制可用时）；默认开 */
+  sandbox: boolean;
+  /** 沙箱内是否允许命令访问网络；默认禁止，需要联网的命令显式放行 */
+  sandboxNetwork: boolean;
 }
 
 export interface ToolDefinition {

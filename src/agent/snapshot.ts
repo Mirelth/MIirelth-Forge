@@ -50,6 +50,15 @@ function gitEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
     GIT_AUTHOR_EMAIL: 'forge@localhost',
     GIT_COMMITTER_NAME: 'forge',
     GIT_COMMITTER_EMAIL: 'forge@localhost',
+    // 快照必须字节级忠实：不受用户全局 core.autocrlf / safecrlf / filemode 影响，
+    // 否则 Windows 上 checkout 会把 LF 转成 CRLF，恢复后内容与快照不一致
+    GIT_CONFIG_COUNT: '3',
+    GIT_CONFIG_KEY_0: 'core.autocrlf',
+    GIT_CONFIG_VALUE_0: 'false',
+    GIT_CONFIG_KEY_1: 'core.safecrlf',
+    GIT_CONFIG_VALUE_1: 'false',
+    GIT_CONFIG_KEY_2: 'core.filemode',
+    GIT_CONFIG_VALUE_2: 'false',
     ...extra,
   };
 }

@@ -1,6 +1,7 @@
 import { spawn, execFile, type ChildProcess } from 'node:child_process';
 import type { Config, ToolResult } from '../types.ts';
 import { truncateOutput } from '../util/text.ts';
+import { spawnSandboxed, type SandboxPlan } from '../util/sandbox.ts';
 
 function str(args: Record<string, unknown>, key: string, fallback = ''): string {
   const value = args[key];
@@ -41,17 +42,26 @@ export interface CommandResult {
   output: string;
   cancelled: boolean;
   timedOut: boolean;
+  /** 沙箱状态说明；未启用沙箱时为 undefined */
+  sandboxNote?: string;
+}
+
+export interface RunCommandOptions {
+  /** 提供时把命令包进 OS 级沙箱（机制可用时） */
+  sandbox?: { network: boolean };
 }
 
 /**
- * `shell: true` 由 Node 选平台默认 shell（POSIX 是 /bin/sh，Windows 是 ComSpec），
+ * 不启用沙箱时 `shell: true` 由 Node 选平台默认 shell（POSIX 是 /bin/sh，Windows 是 ComSpec），
  * 比自己拼 `$SHELL` 更稳：用户把 SHELL 设成 fish 之类也不会突然拿不到 -c 语义。
+ * 启用沙箱时由 sandbox 模块选择 sandbox-exec / bwrap 包裹。
  */
 export function runCommand(
   command: string,
   cwd: string,
   timeoutMs: number,
   signal?: AbortSignal,
+  options?: RunCommandOptions,
 ): Promise<CommandResult> {
   return new Promise((resolve) => {
     if (signal?.aborted) {
@@ -64,9 +74,16 @@ export function runCommand(
     let cancelled = false;
     let timedOut = false;
     let child: ChildProcess;
+    let plan: SandboxPlan | undefined;
     try {
-      // POSIX 上用独立进程组，取消时能一次杀掉整棵树
-      child = spawn(command, { cwd, shell: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
+      if (options?.sandbox) {
+        const wrapped = spawnSandboxed(command, { cwd, network: options.sandbox.network });
+        child = wrapped.child;
+        plan = wrapped.plan;
+      } else {
+        // POSIX 上用独立进程组，取消时能一次杀掉整棵树
+        child = spawn(command, { cwd, shell: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
+      }
     } catch (err) {
       resolve({ code: -1, output: `命令启动失败: ${String(err)}`, cancelled: false, timedOut: false });
       return;
@@ -109,6 +126,7 @@ export function runCommand(
         output: parts.filter(Boolean).join('\n'),
         cancelled,
         timedOut,
+        sandboxNote: plan?.note,
       });
     });
   });
@@ -122,8 +140,11 @@ export async function bashTool(
   const command = str(args, 'command');
   if (!command) return { ok: false, output: '缺少 command 参数' };
   const timeout = Math.max(1, Math.min(600, int(args, 'timeout', 120)));
-  const result = await runCommand(command, cfg.cwd, timeout * 1000, signal);
+  const network = args.network === true || cfg.sandboxNetwork;
+  const result = await runCommand(command, cfg.cwd, timeout * 1000, signal,
+    cfg.sandbox ? { sandbox: { network } } : undefined);
   const body = truncateOutput(result.output.trim() || '(无输出)');
-  if (result.cancelled) return { ok: false, cancelled: true, output: body };
-  return { ok: result.code === 0, output: `[exit ${result.code}]\n${body}` };
+  const note = result.sandboxNote ? `\n[${result.sandboxNote}]` : '';
+  if (result.cancelled) return { ok: false, cancelled: true, output: body + note };
+  return { ok: result.code === 0, output: `[exit ${result.code}]${note}\n${body}` };
 }

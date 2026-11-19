@@ -2,6 +2,40 @@
 
 本项目的所有重要改动都记录在这里。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [未发布]
+
+### 修复
+
+- **`web_fetch` 重定向绕过内网黑名单**：此前 `redirect: 'follow'` 只校验初始 URL，公网地址 302 到 `localhost`/内网 IP 会被直接跟随。现改为手动逐跳处理：每一跳重新校验协议与主机，拒绝跳入内网或非 http/https 协议；最多 5 跳，总时长仍受 10s 预算约束。
+- **`web_fetch` IPv6 映射地址绕过**：`http://[::ffff:127.0.0.1]/` 这类映射/翻译地址实际连的是 IPv4，此前不在黑名单内。现展开成 IPv4 后再判（含 `::ffff:7f00:1` 十六进制与 `::ffff:0:127.0.0.1` 变体）。
+- **`isBlockedHost` 补齐非常规 IPv4 写法**：纯整数（`2130706433`）、十六进制（`0x7f000001`）、八进制（`0177.0.0.1`）、简写（`127.1`）按 inet_aton 语义归一化后判断。`webFetchTool` 因 `new URL()` 先行归一化本不受影响，此修复让函数自身语义完备（纵深防御）。
+- **路径沙箱符号链接逃逸**：`resolveWithin` 此前只做字符串检查，工作目录内指向外部的符号链接/junction 可读写沙箱外文件。现增加 realpath 校验：已存在路径取真实路径比对；新建文件向上找最近已存在祖先再拼回剩余部分；cwd 本身为符号链接时两边都取真实路径。指向工作目录内部的链接不受影响。
+
+- **`web_fetch` DNS 层内网绕过**：公网域名解析到内网 IP（恶意解析 / DNS rebinding）此前拦不住。现请求前解析全部 A/AAAA 记录，任一地址命中黑名单即拒绝；初始 URL 与每一跳重定向目标都做此校验，解析受剩余超时预算约束。
+- **快照受用户全局 git 配置影响**：Windows 上 `core.autocrlf=true` 会让快照恢复出的文件被转成 CRLF，与快照内容不一致，自检也因此失败。快照与自检的 git 调用现固定 `core.autocrlf=false`、`core.safecrlf=false`、`core.filemode=false`，保证字节级忠实、行为跨机器一致。
+
+### 新增（对标竞品补齐能力差距）
+
+- **OS 级命令沙箱**（对标 Codex CLI）：macOS 用 sandbox-exec（Seatbelt 默认拒绝策略），Linux 用 bubblewrap（系统只读挂载 + 私有 /tmp + 可选断网）。可写边界=工作目录+临时目录，网络默认禁止，单条命令可传 `network=true` 放行。Windows 无等价轻量机制，明确降级并提示，不假装隔离。配置 `sandbox` / `sandboxNetwork` 可控。
+- **Hooks**（对标 Claude Code / Codex）：`PreToolUse` / `PostToolUse` 钩子，全局 `~/.forge/hooks.json` + 项目级 `.forge/hooks.json`。钩子从 stdin 收 JSON；Pre 非零退出拦截调用（不建快照不执行），Post 输出作为附注反馈模型。matcher 正则匹配工具名，默认 10s 超时。
+- **LSP 诊断工具 `diagnostics`**（对标 OpenCode）：零依赖 JSON-RPC 客户端，按需拉起 typescript-language-server / pyright，把编译/类型错误喂回模型。优先项目本地 node_modules/.bin；修复了 Windows 上 tsserver 的 URI 盘符大小写/%3A 编码匹配与进程树清理。已用真实语言服务器实测报出类型错误。
+- **网页搜索工具 `web_search`**：免密钥可用——DuckDuckGo HTML 优先，不可达自动降级必应网页解析；可选 BRAVE_API_KEY / BING_API_KEY 换 JSON API。复用内网黑名单 + DNS 校验 + 重定向逐跳校验。已实测返回真实搜索结果。
+- **Agent Skills**（对标 Claude Code）：`.forge/skills/<名称>/SKILL.md`（目录形式可附带脚本/资源）或 `<名称>.md`（单文件），全局+项目级、项目级同名覆盖。frontmatter 提供 name/description；名称+描述清单注入系统提示（渐进披露），模型任务匹配时调用新工具 `use_skill` 加载完整正文，`resource` 参数读取附带资源（限制在技能目录内，拒绝越界/二进制/超大文件）。与手动触发的 `/` 命令互补。
+
+### 变更
+
+- 离线自检从 114 项扩到 156 项：新增符号链接读写拦截与正常路径回归、非常规内网写法、IPv6 映射直连、重定向逐跳校验（内网/非 http 协议/循环上限/正常响应）、DNS 解析校验（内网/混合记录/IPv6/公网放行/解析失败可读）、自定义本地端点免密钥提示、OS 沙箱（可用平台实测越界写入被拒/不可用平台诚实降级/关闭时行为不变）、hooks（加载/拦截/matcher/附注/无配置零开销）、web_search 的 DDG 与 Bing 解析及实体解码、diagnostics 降级与沙箱约束、skills 加载/覆盖/渐进披露/资源读取与越界防护。重定向与 DNS 测试用临时替换全局 fetch / dns.lookup 的离线方案，不依赖外网。
+- 系统提示词加入新工具使用指引（先 diagnostics 验证、先 search 后 fetch、沙箱断网与钩子拦截的行为说明）。
+- README 同步自检项数、工具表与四个新能力小节。
+
+### 已知限制（新增）
+
+- `web_fetch` 的 DNS 校验与实际连接之间仍有理论上的 TOCTOU 窗口（DNS rebinding 极速切换）；彻底防住需要自定义连接器锁定已校验 IP，当前实现已拦掉常规恶意解析。
+- 路径沙箱的 realpath 校验与实际读写之间存在理论上的 TOCTOU 窗口（校验后链接被并发替换），单用户 CLI 场景下风险极低。
+- OS 沙箱仅 macOS/Linux 可用，Windows 明确降级；沙箱内默认断网，联网命令需显式放行。
+- `web_search` 免密钥路径依赖网页解析，页面结构变化可能失效；稳定使用建议配 API 密钥。
+- LSP 诊断需本机装有语言服务器，只覆盖单文件及其可见依赖。
+
 ## [0.2.0] - 2026-11-08
 
 从「能演示的参考实现」推到「可以发布给别人用」。十项硬伤逐条补齐，离线自检从 21 项扩到 89 项。

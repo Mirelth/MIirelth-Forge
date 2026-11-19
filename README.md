@@ -98,18 +98,90 @@ forge --init-config     # 生成配置模板
 | `glob` | `src/**/*.ts` 这类模式查找 | 否 |
 | `grep` | 正则搜索文件内容 | 否 |
 | `repo_map` | 按顶层目录列出仓库结构与顶层声明 | 否 |
-| `web_fetch` | 抓 URL 转纯文本，拒绝内网与回环地址 | 否 |
+| `web_fetch` | 抓 URL 转纯文本，拒绝内网与回环地址（重定向逐跳校验 + DNS 解析校验） | 否 |
+| `web_search` | 搜索互联网返回标题/链接/摘要；默认免密钥（DDG，不通自动降级必应网页），可选 Brave/Bing API | 否 |
+| `diagnostics` | 用 LSP 检查单文件编译/类型错误（ts/js/py），改完代码快速验证 | 否 |
+| `use_skill` | 加载技能完整指令与附带资源（模型按任务自主调用） | 否 |
 | `spawn_agent` | 派发独立上下文的子 agent | 否（子 agent 的写操作照常询问） |
 | `write_file` | 创建/覆盖文件 | 是 |
 | `edit_file` | 替换一段文本；缩进有差异时自动模糊匹配 | 是 |
 | `apply_patch` | 按 unified diff 改多处/多文件 | 是 |
-| `bash` | 在工作目录执行命令，默认 120s 超时 | 是 |
+| `bash` | 在工作目录执行命令，默认 120s 超时；平台支持时在 OS 级沙箱中运行（默认断网，`network=true` 放行） | 是 |
 
-- 所有文件工具都限制在工作目录内，`../` 与绝对路径逃逸会被拒绝。
+- 所有文件工具都限制在工作目录内，`../` 与绝对路径逃逸会被拒绝；指向工作目录外的符号链接/junction 同样被拒绝（realpath 校验，读写都拦）。
 - `edit_file` 在 `old_str` 命中多处时会列出每一处的行号与上下文；跨多处或多文件请用 `apply_patch`，它的任一 hunk 落不了位就整体不写入。
 - `write_file` 缺 `content`、`edit_file` 缺 `new_str` 会直接报错且不落盘——避免模型漏参数把文件清空。要建空文件传 `content: ""`，要删除一段传 `new_str: ""`。
 - 模型输出被长度上限截断时会给一条提示，并让模型在下一轮知道自己上一段没写完。
 - 同一个失败调用（相同工具 + 相同参数，且期间没有任何成功的写操作）第 2 次出现时会被跳过，提示里带上一次的错误与替代方向；改过文件之后的重试不受影响。
+
+## OS 级命令沙箱
+
+`bash` 命令在机制可用的平台上被包进内核强制的边界（对齐 Codex CLI 的沙箱思路）：
+
+| 平台 | 机制 | 边界 |
+| --- | --- | --- |
+| macOS | `sandbox-exec`（Seatbelt） | 默认拒绝；可写=工作目录+临时目录；网络默认禁止 |
+| Linux | `bubblewrap`（bwrap） | 系统目录只读挂载；可写=工作目录+私有 /tmp；`--unshare-net` 断网 |
+| Windows | 无等价轻量机制 | **不假装能沙箱**：明确提示降级，安全依赖审批与快照 |
+
+- 配置 `"sandbox": false` 可关闭；`"sandboxNetwork": true` 全局放行网络。
+- 单条命令确需联网（装依赖、git push）时模型会传 `network=true`。
+- 机制缺失时自动降级为无沙箱并在输出注明，绝不静默假装已隔离。
+- 自检会在沙箱里尝试越界写文件，必须被内核拒绝才算通过（仅 macOS/Linux 实测）。
+
+## Skills
+
+对齐 Claude Code 的 Agent Skills：技能是**模型自主决定何时使用**的能力包，区别于用户手动触发的 `/` 命令。
+
+存放位置（项目级同名覆盖全局）：
+
+| 形式 | 位置 |
+| --- | --- |
+| 目录（可附带脚本/资源） | `~/.forge/skills/<名称>/SKILL.md` 或 `<项目>/.forge/skills/<名称>/SKILL.md` |
+| 单文件（无资源） | `~/.forge/skills/<名称>.md` 或 `<项目>/.forge/skills/<名称>.md` |
+
+```markdown
+<!-- .forge/skills/code-review/SKILL.md -->
+---
+name: code-review
+description: 按团队规范做代码审查，输出按严重程度排序的问题清单
+---
+审查步骤：
+1. 先读附带资源 template.md 了解输出格式（use_skill resource="template.md"）
+2. ……
+```
+
+- **渐进披露**：系统提示只注入名称+描述清单；任务匹配时模型调用 `use_skill` 加载完整正文，不浪费上下文。
+- 附带资源用 `use_skill name="..." resource="相对路径"` 读取，路径限制在技能目录内（越界拒绝），二进制与超大文件拒绝。
+- frontmatter 可选；没有 description 时取正文首行。技能名只允许小写字母/数字/`-`/`_`。
+
+## Hooks
+
+在工具执行前后跑你自己的脚本（对齐 Claude Code / Codex 的钩子机制）。配置放 `~/.forge/hooks.json`（全局）或 `<项目>/.forge/hooks.json`（项目级覆盖）：
+
+```json
+{
+  "PreToolUse":  [{ "matcher": "bash", "command": "node guard.js" }],
+  "PostToolUse": [{ "matcher": "write_file|edit_file", "command": "node lint.js" }]
+}
+```
+
+- 钩子进程从 stdin 收到 `{ event, tool, args, cwd, result? }` JSON。
+- `PreToolUse` 退出码非 0 → **拦截**该调用，输出作为原因反馈给模型（不建快照、不执行）。
+- `PostToolUse` 只通知不拦截，stdout 作为附注给模型（例如自动 lint 反馈）。
+- `matcher` 是工具名正则，缺省匹配全部；每个钩子默认 10s 超时。
+
+## LSP 诊断
+
+`diagnostics` 工具按需拉起语言服务器，把编译/类型错误喂回模型（对齐 OpenCode）：
+
+- `.ts/.tsx/.js/.jsx` → `typescript-language-server`；`.py` → `pyright-langserver`。
+- 优先用项目 `node_modules/.bin` 里的服务器，其次全局 PATH；缺失时给出安装命令，不假装诊断过。
+- 零依赖实现 JSON-RPC 客户端；Windows 上处理了 tsserver 的 URI 盘符大小写与进程树清理。
+
+## 网页搜索
+
+`web_search` 免密钥可用：DuckDuckGo HTML 端点优先，网络不通（部分区域被墙）自动降级必应网页解析。设置 `BRAVE_API_KEY` 或 `BING_API_KEY` 可换 JSON API 后端。所有请求复用内网黑名单 + DNS 校验 + 重定向逐跳校验。
 
 ## 授权
 
@@ -252,23 +324,25 @@ src/
 ## 开发与验证
 
 ```bash
-npm run check        # 离线自检（源码），89 项，不需要网络或密钥
+npm run check        # 离线自检（源码），156 项，不需要网络或密钥
 npm run typecheck    # tsc --noEmit
 npm run build        # 编译到 dist/
 npm run check:dist   # 对编译产物跑同一套自检
 ```
 
-自检覆盖：CJK 宽度与折行、路径沙箱、编辑策略（模糊匹配 / 多重匹配 / `apply_patch` 多 hunk 与失败不落盘）、快照与恢复（git 与非 git 两条路径）、三家协议的 SSE 拼装与 `cache_control`、退避重试、模式化授权、并行合批与写锁、子 agent 隔离与并发上限、MCP 握手/调用/崩溃重启、`web_fetch` 的内网阻断与 HTML 转文本、token 预算与步数上限、Markdown/高亮/增量重绘。
+自检覆盖：CJK 宽度与折行、路径沙箱（越界与符号链接逃逸）、编辑策略（模糊匹配 / 多重匹配 / `apply_patch` 多 hunk 与失败不落盘）、快照与恢复（git 与非 git 两条路径）、三家协议的 SSE 拼装与 `cache_control`、退避重试、模式化授权、并行合批与写锁、子 agent 隔离与并发上限、MCP 握手/调用/崩溃重启、`web_fetch` 的内网阻断（含非常规 IP 写法、IPv6 映射地址、重定向逐跳校验、DNS 解析校验）与 HTML 转文本、token 预算与步数上限、Markdown/高亮/增量重绘、OS 沙箱（可用平台实测越界写入被拒，不可用平台诚实降级）、hooks 拦截与附注、`web_search` 的 DDG/Bing 结果解析、LSP 诊断的降级与沙箱约束、skills 加载/覆盖/渐进披露/资源读取与越界防护。快照与自检的 git 调用固定 `core.autocrlf=false` 等配置，不受用户全局 git 配置影响。
 
 CI 在 Ubuntu / macOS / Windows × Node 20 / 22 / 24 上跑 `typecheck + build + check:dist`。
 
 ## 已知限制
 
-- 没有 `web_search`（需要第三方搜索 API 密钥）。
+- OS 沙箱仅 macOS（Seatbelt）/ Linux（bubblewrap）可用；Windows 无等价轻量内核机制，明确降级为审批+快照，不假装隔离。沙箱内默认断网，需要联网的命令要显式 `network=true`。
+- `web_search` 免密钥路径依赖 DDG/必应网页解析，页面结构变化可能导致解析失效；稳定使用建议配 Brave/Bing API 密钥。
+- LSP 诊断需要本机装有对应语言服务器；只覆盖单文件及其可见依赖，不等于全项目检查。
 - 子 agent 深度固定 1，不能嵌套。
 - MCP 只实现 tools，没有 resources / prompts / sampling。
 - 授权规则只在会话内有效，不落盘。
-- `web_fetch` 的主机名黑名单不解析 DNS，恶意域名解析到内网 IP 的情况拦不住。
+- `web_fetch` 会在请求前解析域名的全部 A/AAAA 记录并拒绝内网结果，但解析与实际连接之间仍有理论上的 TOCTOU 窗口（DNS rebinding 极速切换），彻底防住需要自定义连接器锁定已校验 IP。
 - 语法高亮不是完整词法分析，多行字符串里的插值会当普通文本。
 - `bash` 的非只读命令一律先建快照；在超大仓库上连续执行会明显变慢（只读命令有白名单跳过）。
 - Windows 支持以 CI 矩阵（ubuntu / macos / windows × Node 20 / 22 / 24）跑通自检为准，没有做人工 TUI 手感验证。

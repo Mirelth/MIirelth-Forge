@@ -20,6 +20,7 @@ import { GLOBAL_LOCK, withPathLocks } from '../tools/locks.ts';
 import { buildSystemPrompt } from '../prompt.ts';
 import { makeMessage } from '../session/session.ts';
 import { shorten, truncateOutput } from '../util/text.ts';
+import { fireHooks } from '../config/hooks.ts';
 
 /** 子 agent 能力：由 agent/subagent.ts 实现，loop 只依赖这个接口，避免循环引用 */
 export interface SubagentRunner {
@@ -238,6 +239,15 @@ export async function runTurn(userText: string, ctx: AgentContext): Promise<void
           }
         }
 
+        // PreToolUse 钩子：用户脚本可以在执行前拦截（例如禁止某些命令）
+        const pre = await fireHooks(cfg, 'PreToolUse', call.name, call.args);
+        if (pre.blocked) {
+          toolMessage.content = pre.message;
+          toolMessage.status = 'denied';
+          update(ctx, toolMessage);
+          return;
+        }
+
         if (shouldSnapshot(call.name, call.args)) {
           const snap = ctx.snapshots?.create(`${call.name} ${toolDetail(call)}`.slice(0, 60));
           if (snap) ctx.emit({ type: 'status', text: `已建快照 #${snap.id}` });
@@ -254,7 +264,10 @@ export async function runTurn(userText: string, ctx: AgentContext): Promise<void
         } else {
           result = await executeTool(call.name, call.args, cfg, ctx.signal);
         }
-        toolMessage.content = truncateOutput(result.output, 16_000);
+        // PostToolUse 钩子：只通知不拦截，输出作为附注给模型（例如自动 lint 反馈）
+        const post = await fireHooks(cfg, 'PostToolUse', call.name, call.args, { ok: result.ok, output: result.output });
+        const content = post.message ? `${result.output}\n\n[hook] ${post.message}` : result.output;
+        toolMessage.content = truncateOutput(content, 16_000);
         toolMessage.status = result.ok ? 'done' : result.cancelled ? 'cancelled' : 'error';
         if (result.ok) guard.recordSuccess(call.name, readOnly);
         else if (!result.cancelled) guard.recordFailure(call.name, call.args, result.output);

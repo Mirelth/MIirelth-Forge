@@ -23,6 +23,8 @@ interface ConfigFile {
   approval?: ApprovalMode;
   maxSteps?: number;
   systemPrompt?: string;
+  sandbox?: boolean;
+  sandboxNetwork?: boolean;
 }
 
 function readConfigFile(dataDir: string): ConfigFile {
@@ -75,6 +77,8 @@ export function loadConfig(overrides: ConfigOverrides = {}): Config {
     systemPromptExtra: file.systemPrompt ?? '',
     dataDir,
     cwd: overrides.cwd ?? process.cwd(),
+    sandbox: file.sandbox ?? true,
+    sandboxNetwork: file.sandboxNetwork ?? false,
   };
 }
 
