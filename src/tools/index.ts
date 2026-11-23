@@ -13,7 +13,8 @@ const PATH_PARAM = { type: 'string', description: '相对工作目录的路径' 
 
 /**
  * 派发本身不碰文件系统，也不单独弹授权（子 agent 内部的写操作照常询问）。
- * 但它可能读写任何文件，因此在合批里是屏障、执行时占全局锁——见 isWriteBarrier。
+ * 合批里连续的 spawn_agent 合成一批并行派发（并发上限由池控制）；
+ * 与只读/写类调用之间是屏障。子代理内部的文件写/命令走共享的路径锁/全局锁。
  */
 export const SUBAGENT_TOOL: ToolDefinition = {
   name: 'spawn_agent',

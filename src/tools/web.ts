@@ -108,9 +108,18 @@ export function isBlockedHost(hostname: string): boolean {
     // 全展开写法（0:0:0:0:0:ffff:7f00:1）不匹配上面的短前缀，按 8 组展开后再判映射/翻译地址
     const groups = expandIPv6(host);
     if (groups) {
-      const isMapped = groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff;
-      const isTranslated = groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0 && groups[4] === 0xffff;
+      const zeroHead = groups.slice(0, 4).every((g) => g === 0);
+      // IPv4-mapped ::ffff:a.b.c.d
+      const isMapped = zeroHead && groups[4] === 0 && groups[5] === 0xffff;
+      // IPv4-translated ::ffff:0:a.b.c.d（SIIT）
+      const isTranslated = zeroHead && groups[4] === 0xffff && groups[5] === 0;
       if (isMapped || isTranslated) {
+        const hi = groups[6];
+        const lo = groups[7];
+        return isBlockedHost([(hi >> 8) & 255, hi & 255, (lo >> 8) & 255, lo & 255].join('.'));
+      }
+      // NAT64 知名前缀 64:ff9b::/96 内嵌 IPv4，同样展开判定
+      if (groups[0] === 0x64 && groups[1] === 0xff9b && groups.slice(2, 6).every((g) => g === 0)) {
         const hi = groups[6];
         const lo = groups[7];
         return isBlockedHost([(hi >> 8) & 255, hi & 255, (lo >> 8) & 255, lo & 255].join('.'));

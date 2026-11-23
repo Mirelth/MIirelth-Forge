@@ -46,7 +46,13 @@ export async function withPathLocks<T>(keys: string[], fn: () => Promise<T>): Pr
   const prevGlobal = globalTail;
   const prevTails = ordered.map((key) => tails.get(key) ?? Promise.resolve());
   for (let i = 0; i < ordered.length; i++) {
-    tails.set(ordered[i], Promise.all([prevTails[i], done]).then(() => undefined));
+    const key = ordered[i];
+    const merged = Promise.all([prevTails[i], done]).then(() => undefined);
+    tails.set(key, merged);
+    // 链尾仍是本任务时清掉条目：长会话里锁表不会只增不删
+    void merged.then(() => {
+      if (tails.get(key) === merged) tails.delete(key);
+    });
   }
 
   // 先等登记前的全局链（与更早的 bash 等互斥），再按序拿路径锁。

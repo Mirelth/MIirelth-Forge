@@ -224,11 +224,15 @@ function fuzzyMatchesAt(fileLines: string[], index: number, block: string[]): bo
 }
 
 /** 逐个 hunk 应用；任何一个 hunk 找不到落点就整体失败，不写半截文件。
- * CRLF 文件先归一化成 LF 匹配，写回时恢复原换行风格，不产生混合换行。 */
+ * 纯 CRLF 文件先归一化成 LF 匹配，写回时恢复 CRLF。
+ * 混合换行文件（既有 \r\n 又有裸 \n）不做全局转换——那会把未触及行的
+ * 裸 \n 也改成 \r\n，字节改动超出 hunk 范围；此时按原样匹配。 */
 export function applyHunks(content: string, hunks: Hunk[]): ApplyResult {
-  const crlf = content.includes('\r\n');
-  const normalized = crlf ? content.replace(/\r\n/g, '\n') : content;
-  const restore = (text: string): string => (crlf ? text.replace(/\n/g, '\r\n') : text);
+  const crlfCount = (content.match(/\r\n/g) ?? []).length;
+  const lfCount = (content.match(/\n/g) ?? []).length;
+  const pureCrlf = crlfCount > 0 && crlfCount === lfCount;
+  const normalized = pureCrlf ? content.replace(/\r\n/g, '\n') : content;
+  const restore = (text: string): string => (pureCrlf ? text.replace(/\n/g, '\r\n') : text);
   const fileLines = normalized.split('\n');
   const applied: number[] = [];
   let fuzzyUsed = false;

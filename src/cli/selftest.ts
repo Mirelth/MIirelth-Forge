@@ -32,6 +32,7 @@ import { resolveWithin } from '../util/paths.ts';
 import { fitStyled, stringWidth, stripAnsi, wrapSegments, wrapText } from '../util/text.ts';
 import { detectSandbox, planSandbox, sandboxSelfCheck, seatbeltProfile } from '../util/sandbox.ts';
 import { parseArgs } from './args.ts';
+import { analyzeCommand, gitCommandReadOnly, readOnlyCommand } from '../util/shellparse.ts';
 import { fireHooks, loadHooks, pendingProjectHooks, projectHooksTrusted, trustProjectHooks } from '../config/hooks.ts';
 import { parseBing, parseDuckDuckGo } from '../tools/search_web.ts';
 import { diagnosticsTool } from '../tools/lsp.ts';
@@ -1385,6 +1386,143 @@ export async function selftest(): Promise<void> {
       await httpRegistry.close();
       httpMcpSrv.close();
       fs.rmSync(mcpHttpFile, { force: true });
+    }
+
+    // ---- 第二轮修复回归：平台语义 / 引号内替换 / git 变体 / 清单完整性 ----
+    {
+      // POSIX：双引号内 $( 与反引号仍执行，必须判为复合
+      const posixInject = analyzeCommand('echo "$(rm -rf .)"', 'linux');
+      const posixBacktick = analyzeCommand('echo "`whoami`"', 'linux');
+      const posixVar = analyzeCommand('echo "$HOME"', 'linux');
+      check('命令分析：POSIX 双引号内替换/展开判为复合',
+        posixInject.hasOperators && posixBacktick.hasOperators && posixVar.hasOperators);
+      const posixSafe = analyzeCommand('grep "a;b" file.txt', 'linux');
+      check('命令分析：POSIX 双引号内普通分号仍是单命令',
+        !posixSafe.hasOperators && posixSafe.tokens[0] === 'grep' && posixSafe.tokens[1] === 'a;b');
+      const posixSingle = analyzeCommand("echo 'a$(b)c'", 'linux');
+      check('命令分析：POSIX 单引号内一切字面', !posixSingle.hasOperators);
+      const posixUnclosed = analyzeCommand('echo "abc', 'linux');
+      check('命令分析：未闭合引号保守判为复合', posixUnclosed.hasOperators);
+      // cmd：单引号不是引号、^ 转义与 %VAR% 保守
+      const cmdSingle = analyzeCommand("echo '& calc'", 'win32');
+      const cmdCaret = analyzeCommand('echo x^&calc', 'win32');
+      const cmdVar = analyzeCommand('echo %PATH%', 'win32');
+      const cmdQuoted = analyzeCommand('echo "a&b"', 'win32');
+      check('命令分析：cmd 单引号不保护操作符', cmdSingle.hasOperators);
+      check('命令分析：cmd ^ 转义与 %VAR% 保守判为复合', cmdCaret.hasOperators && cmdVar.hasOperators);
+      check('命令分析：cmd 双引号保护操作符', !cmdQuoted.hasOperators && cmdQuoted.tokens[1] === 'a&b');
+
+      // 授权：git 选项退化不再产生 git* 宽规则
+      const gitOptRule = ruleFor('bash', { command: 'git -C . status' });
+      check('授权：git 带全局选项退化为精确命令记忆',
+        gitOptRule !== null && !gitOptRule.label.includes('*'), gitOptRule?.label ?? 'null');
+      const p3 = new ApprovalPolicy('writes');
+      if (gitOptRule) p3.remember(gitOptRule);
+      check('授权：精确 git 规则不放行 push/clean',
+        p3.needs('bash', { command: 'git push' }, false) && p3.needs('bash', { command: 'git clean -fdx' }, false)
+        && !p3.needs('bash', { command: 'git -C . status' }, false));
+      const lsOptRule = ruleFor('bash', { command: 'ls -la' });
+      check('授权：普通工具选项退化仍为首词通配', lsOptRule?.label === 'bash:ls*', lsOptRule?.label ?? 'null');
+      // 根级文件精确记忆、盘符路径拒绝
+      const rootRule = ruleFor('write_file', { path: 'README.md' });
+      check('授权：根级文件精确记忆不扩大为全树', rootRule?.label === 'write:README.md', rootRule?.label ?? 'null');
+      check('授权：Windows 盘符绝对路径不生成规则',
+        ruleFor('write_file', { path: 'E:/x.txt' }) === null && ruleFor('write_file', { path: '\\\\srv\\share\\f' }) === null);
+
+      // git 只读判定的参数变体
+      const gitTokens = (cmd: string): string[] => analyzeCommand(cmd, 'linux').tokens;
+      check('git 判定：--output/--ext-diff 等写选项不再免快照',
+        !gitCommandReadOnly(gitTokens('git diff --output=f'))
+        && !gitCommandReadOnly(gitTokens('git log --ext-diff'))
+        && !gitCommandReadOnly(gitTokens('git show --textconv HEAD')));
+      check('git 判定：branch/tag 连写与等号变体可写',
+        !gitCommandReadOnly(gitTokens('git branch -dfoo'))
+        && !gitCommandReadOnly(gitTokens('git branch --delete=x'))
+        && !gitCommandReadOnly(gitTokens('git tag -d v1'))
+        && !gitCommandReadOnly(gitTokens('git branch newfeature')));
+      check('git 判定：纯列表与过滤形式仍只读',
+        gitCommandReadOnly(gitTokens('git branch'))
+        && gitCommandReadOnly(gitTokens('git branch --list feature'))
+        && gitCommandReadOnly(gitTokens('git branch -v'))
+        && gitCommandReadOnly(gitTokens('git tag --list'))
+        && gitCommandReadOnly(gitTokens('git branch --contains HEAD')));
+      check('git 判定：全局选项后的子命令正确识别',
+        gitCommandReadOnly(gitTokens('git -C dir status'))
+        && !gitCommandReadOnly(gitTokens('git -C dir push'))
+        && !gitCommandReadOnly(gitTokens('git --no-pager config user.name x')));
+      check('git 判定：reflog expire 可写、show 只读',
+        !gitCommandReadOnly(gitTokens('git reflog expire --all')) && gitCommandReadOnly(gitTokens('git reflog show')));
+      check('快照：与授权共用同一分析器（平台一致）',
+        shouldSnapshot('bash', { command: process.platform === 'win32' ? "echo '& calc'" : 'echo "$(id)"' })
+        && !shouldSnapshot('bash', { command: 'git status --short' }));
+      check('只读判定：find 危险参数与普通形式',
+        !readOnlyCommand(gitTokens('find . -name x -delete')) && readOnlyCommand(gitTokens('find . -name "*.ts"')));
+    }
+
+    await section('清单完整性', async () => {
+      // 超量文件：拷贝截断但清单完整，恢复不误删超量既有文件
+      const many = path.join(tmp, 'many');
+      fs.mkdirSync(many, { recursive: true });
+      // 直接构造「清单完整但拷贝被跳过」的等价场景：用大文件 + 正常文件混合，
+      // 并手工验证 complete 标记写入
+      fs.writeFileSync(path.join(many, 'a.txt'), 'a\n');
+      const storeM = new SnapshotStore(many, path.join(tmp, 'home-many'), 'sess-many');
+      const snapM = storeM.create('第一次');
+      check('清单：complete 标记写入', !!snapM && (() => {
+        const manifest = JSON.parse(fs.readFileSync(path.join(tmp, 'home-many', 'checkpoints', 'sess-many', String(snapM.id), '.forge-manifest.json'), 'utf8')) as { complete?: boolean };
+        return manifest.complete === true;
+      })());
+      // 手工把清单改成不完整，验证恢复不删任何文件
+      const manifestFile = path.join(tmp, 'home-many', 'checkpoints', 'sess-many', String(snapM?.id), '.forge-manifest.json');
+      const parsed = JSON.parse(fs.readFileSync(manifestFile, 'utf8')) as Record<string, unknown>;
+      parsed.complete = false;
+      fs.writeFileSync(manifestFile, JSON.stringify(parsed));
+      fs.writeFileSync(path.join(many, 'a.txt'), 'BROKEN\n');
+      fs.writeFileSync(path.join(many, 'later.txt'), 'later\n');
+      const msgM = storeM.restore();
+      check('清单：不完整时恢复不删任何现有文件',
+        fs.existsSync(path.join(many, 'later.txt')) && msgM.includes('不完整'), msgM);
+      check('清单：不完整时仍还原已拷贝文件', fs.readFileSync(path.join(many, 'a.txt'), 'utf8') === 'a\n');
+    });
+
+    {
+      // 混合换行文件：补丁不得改动未触及行的裸 \n
+      fs.writeFileSync(path.join(tmp, 'mixed.txt'), 'alpha\r\nbeta\n gamma\r\ndelta\n');
+      const mixedPatch = '--- a/mixed.txt\n+++ b/mixed.txt\n@@ -1,2 +1,2 @@\n alpha\r\n-beta\r\n+beta2\r\n';
+      // patch 文本里的 hunk 行按 LF 解析；目标文件混合换行 → 按原样匹配会失败，
+      // 用能命中的形式：直接改纯 LF 行
+      const mixedPatch2 = '--- a/mixed.txt\n+++ b/mixed.txt\n@@ -4,1 +4,1 @@\n-delta\n+delta2\n';
+      const mixedResult = await executeTool('apply_patch', { patch: mixedPatch2 }, cfg);
+      const mixedBody = fs.readFileSync(path.join(tmp, 'mixed.txt'), 'utf8');
+      check('编辑：混合换行文件未触及行保持原样',
+        mixedResult.ok && mixedBody === 'alpha\r\nbeta\n gamma\r\ndelta2\n', JSON.stringify(mixedBody));
+      void mixedPatch;
+
+      // 子代理同轮并行合批
+      const spawnBatch = batchToolCalls([
+        { id: '1', name: 'spawn_agent', args: {} },
+        { id: '2', name: 'spawn_agent', args: {} },
+        { id: '3', name: 'read_file', args: {} },
+      ]);
+      check('并行：连续 spawn_agent 合成一批',
+        spawnBatch.length === 2 && spawnBatch[0].length === 2 && spawnBatch[0].every((c) => c.name === 'spawn_agent'),
+        spawnBatch.map((b) => b.map((c) => c.name).join('+')).join(' | '));
+      const mixedBatch = batchToolCalls([
+        { id: '1', name: 'read_file', args: {} },
+        { id: '2', name: 'spawn_agent', args: {} },
+        { id: '3', name: 'spawn_agent', args: {} },
+        { id: '4', name: 'write_file', args: {} },
+        { id: '5', name: 'spawn_agent', args: {} },
+      ]);
+      check('并行：spawn 批与读写批互为屏障',
+        mixedBatch.length === 4 && mixedBatch[1].length === 2 && mixedBatch[2][0].name === 'write_file' && mixedBatch[3][0].name === 'spawn_agent',
+        mixedBatch.map((b) => b.map((c) => c.name).join('+')).join(' | '));
+
+      // IPv6 翻译地址与 NAT64
+      check('web_fetch：IPv4 翻译地址全展开被识别',
+        isBlockedHost('0:0:0:0:ffff:0:7f00:1') && isBlockedHost('::ffff:0:127.0.0.1'));
+      check('web_fetch：NAT64 内嵌回环被拦、公网放行',
+        isBlockedHost('64:ff9b::7f00:1') && isBlockedHost('64:ff9b::127.0.0.1') && !isBlockedHost('64:ff9b::808:808'));
     }
   } catch (err) {
     check('自检过程无异常', false, err instanceof Error ? err.stack ?? err.message : String(err));

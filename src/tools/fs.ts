@@ -85,8 +85,11 @@ export function editFileTool(args: Record<string, unknown>, cfg: Config): ToolRe
     return { ok: true, output: `已修改 ${relativeDisplay(cfg.cwd, abs)}（替换 ${exact.length} 处）` };
   }
 
-  // CRLF 文件：模型给的 old_str 通常是 LF，精确匹配必失败。归一化后重试，写回保持 CRLF
-  if (exact.length === 0 && original.includes('\r\n') && !oldStr.includes('\r\n')) {
+  // 纯 CRLF 文件：模型给的 old_str 通常是 LF，精确匹配必失败。归一化后重试，写回保持 CRLF。
+  // 混合换行文件不做全局转换（会改动未触及行的裸 \n），按原样匹配
+  const crlfCount = (original.match(/\r\n/g) ?? []).length;
+  const pureCrlf = crlfCount > 0 && crlfCount === (original.match(/\n/g) ?? []).length;
+  if (exact.length === 0 && pureCrlf && !oldStr.includes('\r\n')) {
     const lfOriginal = original.replace(/\r\n/g, '\n');
     const lfExact = findExact(lfOriginal, oldStr);
     if (lfExact.length === 1 || (lfExact.length > 1 && replaceAll)) {
@@ -127,9 +130,8 @@ export function editFileTool(args: Record<string, unknown>, cfg: Config): ToolRe
     };
   }
   let updated = original.slice(0, fuzzy.start) + newStr + original.slice(fuzzy.end);
-  // 原文件是 CRLF 而替换段是 LF 时，统一回 CRLF，不产生混合换行
-  const crlf = original.includes('\r\n') && !newStr.includes('\r\n');
-  if (crlf) updated = updated.replace(/\r\n/g, '\n').replace(/\n/g, '\r\n');
+  // 纯 CRLF 文件而替换段是 LF 时，统一回 CRLF；混合换行文件不动未触及行
+  if (pureCrlf && !newStr.includes('\r\n')) updated = updated.replace(/\r\n/g, '\n').replace(/\n/g, '\r\n');
   fs.writeFileSync(abs, updated, 'utf8');
   return {
     ok: true,
@@ -182,9 +184,10 @@ export function applyPatchTool(args: Record<string, unknown>, cfg: Config): Tool
   // 落盘也要原子：逐个写之前先备份原文件（含删除项），任何一步 IO 失败就整体回滚，
   // 不留「一半文件已改、另一半没改」的状态
   interface Backup { abs: string; existed: boolean; data: Buffer | null }
-  const backups: Backup[] = [];
+  // 同一路径在 patch 里出现多次时只备份第一次（原始状态），否则回滚会还原到中间态
+  const backups = new Map<string, Backup>();
   const rollback = (): void => {
-    for (const backup of backups.reverse()) {
+    for (const backup of [...backups.values()].reverse()) {
       try {
         if (!backup.existed) {
           fs.rmSync(backup.abs, { force: true });
@@ -199,7 +202,9 @@ export function applyPatchTool(args: Record<string, unknown>, cfg: Config): Tool
   try {
     for (const item of staged) {
       const existed = fs.existsSync(item.abs);
-      backups.push({ abs: item.abs, existed, data: existed ? fs.readFileSync(item.abs) : null });
+      if (!backups.has(item.abs)) {
+        backups.set(item.abs, { abs: item.abs, existed, data: existed ? fs.readFileSync(item.abs) : null });
+      }
       if (item.content === null) {
         if (existed) fs.rmSync(item.abs);
         summary.push(`删除 ${item.rel}`);

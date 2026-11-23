@@ -98,7 +98,7 @@ export interface SubagentActivity {
   /** 展示用的序号 */
   index: number;
   task: string;
-  status: 'running' | 'done' | 'error';
+  status: 'running' | 'done' | 'error' | 'cancelled';
   toolCount: number;
   startedAt: number;
   finishedAt?: number;

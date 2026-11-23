@@ -19,7 +19,9 @@ function int(args: Record<string, unknown>, key: string, fallback: number): numb
  * 用户按了 Esc 却还在占 CPU——这是「取消」最容易被做假的地方。
  */
 export function killTree(child: ChildProcess): void {
-  if (child.exitCode !== null || child.pid === undefined) return;
+  if (child.pid === undefined) return;
+  // 被信号杀死时 exitCode 为 null 但 signalCode 非空：壳已死，孙进程可能还活着，
+  // 仍要按 pid 杀树（taskkill /T、进程组 kill 对已死的组长依然能清理组员）
   if (process.platform === 'win32') {
     // /T 连子进程一起杀，/F 强制；进程已退出时 taskkill 会非零退出，忽略即可
     execFile('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {});

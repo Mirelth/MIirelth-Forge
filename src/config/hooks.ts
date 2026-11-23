@@ -105,7 +105,12 @@ export function projectHooksTrusted(cfg: Config): boolean {
   return readTrust(cfg)[trustKey(cfg)] === hash;
 }
 
-/** 用户确认后调用：记住当前内容的哈希 */
+/**
+ * 用户确认后调用：记住当前内容的哈希。
+ * 边界：信任只覆盖 hooks.json 本身；command 引用的脚本（如 node check.js）
+ * 内容变化不会使信任失效——信任的是「这个仓库的这套钩子命令」，脚本属于仓库代码，
+ * 与信任仓库本身是同一层决策。
+ */
 export function trustProjectHooks(cfg: Config): boolean {
   const hash = projectHooksHash(cfg);
   if (hash === null) return false;

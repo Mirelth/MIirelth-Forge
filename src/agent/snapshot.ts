@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { analyzeCommand, readOnlyCommand } from '../util/shellparse.ts';
 
 /**
  * 改动前的快照。git 仓库里走影子 ref（refs/forge/checkpoints/N），
@@ -15,45 +16,6 @@ const MAX_COPY_FILE = 2 * 1024 * 1024;
 const MAX_COPY_FILES = 5000;
 /** 非 git 快照的文件清单：恢复时只删除「清单里没有」的文件，没拷进快照的既有文件绝不误删 */
 const MANIFEST_NAME = '.forge-manifest.json';
-
-/** 明显只读的 bash 命令不建快照，避免连续查询把仓库反复哈希一遍 */
-const READ_ONLY_COMMANDS = new Set([
-  'ls', 'cat', 'head', 'tail', 'wc', 'pwd', 'which', 'echo', 'stat', 'file',
-  'rg', 'fd', 'find', 'du', 'df', 'env', 'date', 'whoami', 'uname',
-]);
-
-/** 白名单命令带上这些参数就可能写/删文件（find -delete、tee 等），不再视为只读 */
-const MUTATING_FLAGS = new Set(['-delete', '-exec', '-execdir', '-ok', '-okdir', '-fprint', '-fprint0', '-fprintf', '-fls']);
-
-/** git 的这些子命令只读；branch/remote/config 等可写形式不在此列，一律建快照 */
-const GIT_READ_ONLY_SUBS = new Set([
-  'status', 'diff', 'log', 'show', 'rev-parse', 'ls-files', 'ls-tree',
-  'blame', 'describe', 'shortlog', 'cat-file', 'for-each-ref', 'reflog',
-]);
-
-/** 引号外的重定向与控制操作符：出现即按可写处理 */
-function hasWriteOperators(command: string): boolean {
-  let quote: '"' | "'" | null = null;
-  for (let i = 0; i < command.length; i++) {
-    const c = command[i];
-    if (c === '\\' && quote !== "'") {
-      i++;
-      continue;
-    }
-    if (quote) {
-      if (c === quote) quote = null;
-      continue;
-    }
-    if (c === '"' || c === "'") {
-      quote = c;
-      continue;
-    }
-    if (';|&<>`'.includes(c)) return true;
-    if (c === '$' && command[i + 1] === '(') return true;
-    if (c === '\n' || c === '\r') return true;
-  }
-  return false;
-}
 
 const WRITE_TOOLS = new Set(['write_file', 'edit_file', 'apply_patch']);
 
@@ -71,21 +33,11 @@ export interface SnapshotEntry extends Snapshot {
 export function bashNeedsSnapshot(command: string): boolean {
   const trimmed = command.trim();
   if (!trimmed) return false;
-  // `echo x > file`、`find . -delete`、`a && b`：白名单首词不代表整条命令只读
-  if (hasWriteOperators(trimmed)) return true;
-  const tokens = trimmed.split(/\s+/);
-  const first = tokens[0] ?? '';
-  if (first === 'git') {
-    const sub = tokens[1] ?? '';
-    if (sub === 'branch' || sub === 'tag') {
-      // 纯列表形式只读；带删除/改名/新建参数则可写
-      return tokens.slice(2).some((t) => /^-(d|D|-delete|-m|-M|-move|-c|-C|-copy|-f|-force)$/.test(t) || !t.startsWith('-'));
-    }
-    return !GIT_READ_ONLY_SUBS.has(sub);
-  }
-  if (!READ_ONLY_COMMANDS.has(first)) return true;
-  if (first === 'find' && tokens.some((t) => MUTATING_FLAGS.has(t))) return true;
-  return false;
+  // 与授权共用同一套平台感知分析：操作符/替换/展开一律建快照，
+  // 白名单还要看参数（git diff --output=、find -delete、git branch -dfoo 等）
+  const analysis = analyzeCommand(trimmed);
+  if (analysis.hasOperators) return true;
+  return !readOnlyCommand(analysis.tokens);
 }
 
 function gitEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
@@ -112,14 +64,25 @@ function runGit(cwd: string, args: string[], env: Record<string, string> = {}): 
   return execFileSync('git', args, { cwd, encoding: 'utf8', env: gitEnv(env), stdio: ['ignore', 'pipe', 'pipe'] });
 }
 
-function walkFiles(root: string): string[] {
+interface WalkResult {
+  files: string[];
+  /** 枚举是否完整：撞上限/读不了的目录都算不完整，清单不完整时恢复绝不删文件 */
+  complete: boolean;
+}
+
+function walkFiles(root: string, maxFiles = MAX_COPY_FILES, maxDepth = 20): WalkResult {
   const out: string[] = [];
+  let complete = true;
   const visit = (dir: string, depth: number): void => {
-    if (depth > 20 || out.length >= MAX_COPY_FILES) return;
+    if (depth > maxDepth || out.length >= maxFiles) {
+      complete = false;
+      return;
+    }
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch {
+      complete = false;
       return;
     }
     for (const entry of entries) {
@@ -127,12 +90,19 @@ function walkFiles(root: string): string[] {
       const abs = path.join(dir, entry.name);
       if (entry.isDirectory()) visit(abs, depth + 1);
       else if (entry.isFile()) out.push(abs);
-      if (out.length >= MAX_COPY_FILES) return;
+      if (out.length >= maxFiles) {
+        complete = false;
+        return;
+      }
     }
   };
   visit(root, 0);
-  return out;
+  return { files: out, complete };
 }
+
+/** 清单枚举：不受拷贝数量限制（拷贝可以跳过，清单必须完整），只留防失控的硬上限 */
+const MANIFEST_MAX_FILES = 200_000;
+const MANIFEST_MAX_DEPTH = 64;
 
 /** 删除时必须跳过的路径：永远不碰依赖目录与构建产物 */
 function deletable(rel: string): boolean {
@@ -236,12 +206,20 @@ export class SnapshotStore {
     try {
       fs.mkdirSync(target, { recursive: true });
       // 清单记录快照时刻的全部文件（含因体积/数量被跳过拷贝的），
-      // 恢复时据此区分「快照后新增」与「快照里就有但没拷」，后者绝不能删
+      // 恢复时据此区分「快照后新增」与「快照里就有但没拷」，后者绝不能删。
+      // 清单枚举与拷贝限量分开：拷贝到 5000 个就停，但清单继续数到硬上限，
+      // 否则超量文件不进清单、恢复时被当「新增」误删
+      const walk = walkFiles(this.cwd, MANIFEST_MAX_FILES, MANIFEST_MAX_DEPTH);
       const manifest: string[] = [];
       const skipped: string[] = [];
-      for (const abs of walkFiles(this.cwd)) {
+      let copied = 0;
+      for (const abs of walk.files) {
         const rel = path.relative(this.cwd, abs).split(path.sep).join('/');
         manifest.push(rel);
+        if (copied >= MAX_COPY_FILES) {
+          skipped.push(rel);
+          continue;
+        }
         try {
           if (fs.statSync(abs).size > MAX_COPY_FILE) {
             skipped.push(rel);
@@ -254,8 +232,9 @@ export class SnapshotStore {
         const dest = path.join(target, rel);
         fs.mkdirSync(path.dirname(dest), { recursive: true });
         fs.copyFileSync(abs, dest);
+        copied++;
       }
-      fs.writeFileSync(path.join(target, MANIFEST_NAME), JSON.stringify({ files: manifest, skipped }), 'utf8');
+      fs.writeFileSync(path.join(target, MANIFEST_NAME), JSON.stringify({ files: manifest, skipped, complete: walk.complete }), 'utf8');
       return { id, createdAt: now, label, kind: 'copy' };
     } catch {
       this.nextId = id;
@@ -355,28 +334,39 @@ export class SnapshotStore {
     if (!fs.existsSync(source)) return `没有找到快照 #${id}。`;
     try {
       const keep = new Set<string>();
-      for (const abs of walkFiles(source)) {
+      for (const abs of walkFiles(source, MANIFEST_MAX_FILES, MANIFEST_MAX_DEPTH).files) {
         const rel = path.relative(source, abs).split(path.sep).join('/');
         if (rel !== MANIFEST_NAME) keep.add(rel);
       }
-      // 快照时刻的完整清单（含被跳过拷贝的大文件/超量文件）；旧格式快照没有清单，
-      // 无法区分「新增」与「没拷」，宁可保留全部现有文件也不误删
+      // 快照时刻的完整清单（含被跳过拷贝的大文件/超量文件）；旧格式快照没有清单、
+      // 或清单标记不完整（枚举撞上限/目录读不了），都无法区分「新增」与「没拷」，
+      // 宁可保留全部现有文件也不误删
       let present: Set<string> | null = null;
+      let incomplete = false;
       try {
-        const parsed = JSON.parse(fs.readFileSync(path.join(source, MANIFEST_NAME), 'utf8')) as { files?: unknown };
-        if (Array.isArray(parsed.files)) present = new Set(parsed.files.filter((f): f is string => typeof f === 'string'));
+        const parsed = JSON.parse(fs.readFileSync(path.join(source, MANIFEST_NAME), 'utf8')) as { files?: unknown; complete?: unknown };
+        if (Array.isArray(parsed.files)) {
+          present = new Set(parsed.files.filter((f): f is string => typeof f === 'string'));
+          if (parsed.complete === false) incomplete = true;
+        }
       } catch {
         present = null;
       }
       let removed = 0;
-      if (present) {
-        for (const abs of walkFiles(this.cwd)) {
-          const rel = path.relative(this.cwd, abs).split(path.sep).join('/');
-          if (present.has(rel) || !deletable(rel)) continue;
-          try {
-            fs.rmSync(abs, { force: true });
-            removed++;
-          } catch { /* 忽略 */ }
+      if (present && !incomplete) {
+        const current = walkFiles(this.cwd, MANIFEST_MAX_FILES, MANIFEST_MAX_DEPTH);
+        // 当前枚举不完整时也不能删：漏枚举的既有文件会被误判为新增
+        if (current.complete) {
+          for (const abs of current.files) {
+            const rel = path.relative(this.cwd, abs).split(path.sep).join('/');
+            if (present.has(rel) || !deletable(rel)) continue;
+            try {
+              fs.rmSync(abs, { force: true });
+              removed++;
+            } catch { /* 忽略 */ }
+          }
+        } else {
+          incomplete = true;
         }
       }
       for (const rel of keep) {
@@ -384,7 +374,7 @@ export class SnapshotStore {
         fs.mkdirSync(path.dirname(dest), { recursive: true });
         fs.copyFileSync(path.join(source, rel), dest);
       }
-      const note = present ? '' : '（该快照缺少文件清单，未删除任何现有文件）';
+      const note = present && !incomplete ? '' : '（文件清单缺失或不完整，未删除任何现有文件）';
       return `已回到快照 #${id}（恢复 ${keep.size} 个文件${removed ? `，删除 ${removed} 个快照后新增的文件` : ''}）${note}。`;
     } catch (err) {
       return `恢复到快照 #${id} 失败：${err instanceof Error ? err.message : String(err)}`;

@@ -1,5 +1,8 @@
 import path from 'node:path';
 import type { ApprovalMode, ApprovalRequest } from '../types.ts';
+import { analyzeCommand, hasShellOperators } from '../util/shellparse.ts';
+
+export { hasShellOperators };
 
 /** 一条可复用的授权规则：工具 + 归一化模式 */
 export interface ApprovalRule {
@@ -46,46 +49,26 @@ function commandSubject(args: Record<string, unknown>): string {
 }
 
 /**
- * 含 shell 控制字符/替换的命令不参与模式化记忆：`git status; rm -rf .`
- * 的前缀与 `git status` 相同，靠 glob 无法区分。这类命令永远逐条询问。
- * 引号内的字符不触发（`grep "a;b"` 仍是单条命令）。
- */
-export function hasShellOperators(command: string): boolean {
-  let quote: '"' | "'" | null = null;
-  for (let i = 0; i < command.length; i++) {
-    const c = command[i];
-    if (c === '\\' && quote !== "'") {
-      i++;
-      continue;
-    }
-    if (quote) {
-      if (c === quote) quote = null;
-      continue;
-    }
-    if (c === '"' || c === "'") {
-      quote = c;
-      continue;
-    }
-    if (';|&<>`'.includes(c)) return true;
-    if (c === '$' && command[i + 1] === '(') return true;
-    if (c === '\n' || c === '\r') return true;
-  }
-  return false;
-}
-
-/**
- * bash 的规则取「首词 + 子命令」：`git status --short` → `git status*`，
- * 首词后面直接是选项时退化为「首词 + *」：`ls -la` → `ls*`。
- * 展示给用户的就是最终生效的模式，不存在隐藏的扩大。
+ * bash 的规则取「首词 + 子命令」：`git status --short` → `git status*`。
+ * 次词是选项时不能退化成 `git*`——那会把 push/clean 一起放行；
+ * 对 git 这类子命令决定危险性的工具，退化为**精确命令**记忆（只放行一模一样的命令）。
+ * 其余工具（ls -la → ls*）首词即语义，退化安全。
  * 复合命令没有可安全记忆的前缀，返回 null（按 a 也不会放行后续同类命令）。
  */
+const SUBCOMMAND_TOOLS = new Set(['git', 'npm', 'pnpm', 'yarn', 'docker', 'kubectl', 'cargo', 'pip', 'pip3', 'brew', 'apt', 'systemctl']);
+
 function bashPattern(subject: string): string | null {
-  if (hasShellOperators(subject)) return null;
-  const tokens = subject.split(' ').filter(Boolean);
+  // 规则可能在任意平台被记忆与比对：两种 shell 语义都判一遍，
+  // 任一视为复合就不记忆（cmd 不认 $(，但 POSIX 认；反之单引号 cmd 不保护）
+  const posix = analyzeCommand(subject, 'linux');
+  const cmd = analyzeCommand(subject, 'win32');
+  if (posix.hasOperators || cmd.hasOperators) return null;
+  const tokens = posix.tokens;
   if (tokens.length === 0) return null;
   const head = tokens[0];
   const second = tokens[1];
   if (second && !second.startsWith('-')) return `${head} ${second}*`;
+  if (SUBCOMMAND_TOOLS.has(head)) return subject; // 精确匹配，不加通配
   return `${head}*`;
 }
 
@@ -98,10 +81,17 @@ function writeSubject(args: Record<string, unknown>): string {
   return normalized === '.' ? '' : normalized;
 }
 
+/** 越界或绝对路径（含 Windows 盘符/UNC）没有可安全记忆的主体 */
+function outsideWorkspace(subject: string): boolean {
+  return subject === '..' || subject.startsWith('../')
+    || path.posix.isAbsolute(subject) || path.win32.isAbsolute(subject);
+}
+
 function writePattern(subject: string): string {
   if (!subject) return '*';
   const dir = path.posix.dirname(subject);
-  if (dir === '.' || dir === '') return '*';
+  // 根级文件精确记忆：`write:*` 会一次放行整棵树，语义扩大太多
+  if (dir === '.' || dir === '') return subject;
   return `${dir}/**`;
 }
 
@@ -117,7 +107,7 @@ export function ruleFor(name: string, args: Record<string, unknown>): ApprovalRu
   if (WRITE_TOOLS.has(name)) {
     const subject = writeSubject(args);
     // 逃出工作目录的路径不生成规则，避免把越界路径记成授权
-    if (subject === '..' || subject.startsWith('../') || path.posix.isAbsolute(subject)) return null;
+    if (outsideWorkspace(subject)) return null;
     const pattern = writePattern(subject);
     return { tool: 'write', pattern, label: `write:${pattern}` };
   }
@@ -183,9 +173,10 @@ export class ApprovalPolicy {
 
   matches(name: string, args: Record<string, unknown>): boolean {
     const subject = subjectFor(name, args);
-    // 复合命令与越界/绝对路径没有可安全比对的主体，规则一律不适用
-    if (name === 'bash' && hasShellOperators(subject)) return false;
-    if (WRITE_TOOLS.has(name) && (subject === '..' || subject.startsWith('../') || path.posix.isAbsolute(subject))) return false;
+    // 复合命令与越界/绝对路径没有可安全比对的主体，规则一律不适用。
+    // 双平台语义都判：规则与执行可能不在同一种 shell 语义下
+    if (name === 'bash' && (analyzeCommand(subject, 'linux').hasOperators || analyzeCommand(subject, 'win32').hasOperators)) return false;
+    if (WRITE_TOOLS.has(name) && outsideWorkspace(subject)) return false;
     return this.rules.some((r) => ruleToolMatches(r.tool, name) && globMatch(r.pattern, subject));
   }
 

@@ -139,8 +139,10 @@ export class TUI {
   }
 
   start(): void {
-    // Windows 传统 conhost（无 WT_SESSION）不支持 SGR 鼠标捕获，降级不开鼠标
-    const legacyConsole = process.platform === 'win32' && !process.env.WT_SESSION;
+    // Windows 传统 conhost 不支持 SGR 鼠标捕获，降级不开鼠标。
+    // Windows Terminal / VSCode / ConEmu / Cmder 等现代终端有各自的环境标记，不能误判
+    const modernTerminal = !!(process.env.WT_SESSION || process.env.TERM_PROGRAM || process.env.ConEmuANSI || process.env.ConEmuPID || process.env.CMDER_ROOT);
+    const legacyConsole = process.platform === 'win32' && !modernTerminal;
     this.screen.start(legacyConsole);
     this.started = true;
     readline.emitKeypressEvents(process.stdin);
@@ -229,18 +231,20 @@ export class TUI {
     return lines;
   }
 
-  /** 粘贴缓冲：结束标记可能被劈在两个块里，尾部留 5 字符等下一块拼齐 */
-  private appendPaste(text: string): void {
+  /** 粘贴缓冲：结束标记可能被劈在两个块里，尾部留 5 字符等下一块拼齐。
+   * 返回结束标记之后的剩余字符（可能与后续按键同块到达），由调用方继续处理 */
+  private appendPaste(text: string): string {
     const END = '\x1b[201~';
     this.pasteBuffer += text;
     const endAt = this.pasteBuffer.indexOf(END);
     if (endAt >= 0) {
       const body = this.pasteBuffer.slice(0, endAt);
+      const rest = this.pasteBuffer.slice(endAt + END.length);
       this.pasting = false;
       this.pasteBuffer = '';
       this.insert(body.replace(/\r\n?/g, '\n'));
       this.schedule();
-      return;
+      return rest;
     }
     // 尚未收到结束标记：把可能是标记前缀的尾部留在缓冲里，其余先落输入
     const keep = Math.min(END.length - 1, this.pasteBuffer.length);
@@ -253,6 +257,7 @@ export class TUI {
       this.insert(body.replace(/\r\n?/g, '\n'));
       this.schedule();
     }
+    return '';
   }
 
   private onKey = (str: string | undefined, rawKey: KeyInfo | undefined): void => {
@@ -261,15 +266,23 @@ export class TUI {
     const sequence = key.sequence ?? str ?? '';
 
     // 括号粘贴：终端把整段粘贴包在 \x1b[200~ ... \x1b[201~ 里，一次性插入，不当成按键。
-    // 大段粘贴会被终端拆成多个 keypress：起始标记后进入缓冲，直到结束标记才落输入
+    // 大段粘贴会被终端拆成多个 keypress：起始标记后进入缓冲，直到结束标记才落输入。
+    // 结束标记可能与后续按键同块到达：剩余字符按普通输入继续处理，不丢弃
+    let effective = sequence;
     if (this.pasting) {
-      this.appendPaste(sequence);
-      return;
-    }
-    if (sequence.startsWith('\x1b[200~')) {
+      const rest = this.appendPaste(sequence);
+      if (!rest) return;
+      effective = rest;
+    } else if (sequence.startsWith('\x1b[200~')) {
       this.pasting = true;
       this.pasteBuffer = '';
-      this.appendPaste(sequence.slice('\x1b[200~'.length));
+      const rest = this.appendPaste(sequence.slice('\x1b[200~'.length));
+      if (!rest) return;
+      effective = rest;
+    }
+    if (effective !== sequence) {
+      // 剩余部分作为新的输入序列重走一遍按键处理（粘贴态已关闭，不会递归进缓冲）
+      this.onKey(effective, { ...key, sequence: effective, name: effective.length === 1 ? effective : '' });
       return;
     }
 
@@ -289,13 +302,19 @@ export class TUI {
 
     if (this.confirmState) {
       if (key.ctrl && name === 'c') {
-        this.resolveConfirm('no');
+        // Ctrl+C 是「取消」：拒绝当前与全部排队的授权请求，并中止本轮生成
+        while (this.confirmState) this.resolveConfirm('no');
+        if (this.busy) this.abort?.abort();
         return;
       }
       const char = (str ?? '').toLowerCase();
       if (char === 'y' || name === 'return') this.resolveConfirm('yes');
-      else if (char === 'n' || name === 'escape') this.resolveConfirm('no');
-      else if (char === 'a') this.resolveConfirm('always');
+      else if (char === 'n') this.resolveConfirm('no');
+      else if (name === 'escape') {
+        // Esc 同样是取消语义：清空排队，不让用户逐个按 n
+        while (this.confirmState) this.resolveConfirm('no');
+        if (this.busy) this.abort?.abort();
+      } else if (char === 'a') this.resolveConfirm('always');
       return;
     }
 
@@ -939,9 +958,12 @@ export class TUI {
     out.push({ text: '', style: '' });
     for (const activity of this.subagents) {
       const elapsed = formatDuration((activity.finishedAt ?? Date.now()) - activity.startedAt);
-      const icon = activity.status === 'running' ? '▸' : activity.status === 'done' ? '✓' : '✗';
+      const icon = activity.status === 'running' ? '▸' : activity.status === 'done' ? '✓' : activity.status === 'cancelled' ? '⊘' : '✗';
       const expanded = this.expandedSubagent === activity.id;
-      const style = activity.status === 'error' ? ANSI.red : activity.status === 'running' ? ANSI.cyan : ANSI.green;
+      const style = activity.status === 'error' ? ANSI.red
+        : activity.status === 'running' ? ANSI.cyan
+        : activity.status === 'cancelled' ? ANSI.gray
+        : ANSI.green;
       out.push({
         text: `  ${icon} 子 agent #${activity.index} · ${activity.toolCount} 个工具 · ${elapsed}   ${expanded ? '[Tab 收起]' : '[Tab 展开]'}`,
         style,

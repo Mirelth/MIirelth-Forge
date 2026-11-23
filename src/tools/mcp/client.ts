@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import type { McpServerConfig } from '../../config/mcp.ts';
+import { killTree } from '../shell.ts';
 
 export interface McpTool {
   name: string;
@@ -220,17 +221,20 @@ export class McpClient {
     this.closed = true;
     const child = this.child;
     this.child = null;
-    if (!child || child.exitCode !== null) return;
+    // 信号退出时 exitCode 为 null：用 signalCode 一并判断，避免对死进程空等 5 秒
+    if (!child || child.exitCode !== null || child.signalCode !== null) return;
     await new Promise<void>((resolve) => {
       const timer = setTimeout(() => {
-        child.kill('SIGKILL');
+        // Windows 上 shell:true 启动的是 cmd 壳，只 kill 壳会留下服务孙进程；杀整棵树
+        killTree(child);
         resolve();
       }, 5000);
       child.once('exit', () => {
         clearTimeout(timer);
         resolve();
       });
-      child.kill('SIGTERM');
+      if (process.platform === 'win32') killTree(child);
+      else child.kill('SIGTERM');
     });
   }
 }

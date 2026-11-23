@@ -28,10 +28,15 @@ export interface SubagentHost {
 const DEFAULT_LIMIT = 3;
 const RESULT_LIMIT = 8000;
 
-function lastAssistantText(session: Session): string {
+/**
+ * 最终答复 = 最后一条 assistant 消息的文本。
+ * 不能向前翻找「任意有文本的 assistant」——中途出错时早期的过程性文本
+ * 会把失败掩盖成成功。
+ */
+function finalAssistantText(session: Session): string {
   for (let i = session.messages.length - 1; i >= 0; i--) {
     const message = session.messages[i];
-    if (message.role === 'assistant' && message.content.trim()) return message.content.trim();
+    if (message.role === 'assistant') return message.content.trim();
   }
   return '';
 }
@@ -117,9 +122,15 @@ export class SubagentPool implements SubagentRunner {
 
     try {
       await runTurn(task, ctx);
+      // 用户取消：不是失败，也不记入失败守卫
+      if (this.host.signal?.aborted) {
+        activity.status = 'cancelled';
+        activity.result = '已取消';
+        return { ok: false, cancelled: true, output: '[已取消] 子 agent 被用户取消' };
+      }
       // runTurn 把错误吞成 info 消息：这里检查子会话里的错误痕迹，失败不能报成功
       const errors = child.messages.filter((m) => m.role === 'info' && m.content.startsWith('错误：'));
-      const text = lastAssistantText(child);
+      const text = finalAssistantText(child);
       if (errors.length > 0 && !text) {
         const message = errors.map((m) => m.content).join('\n');
         activity.status = 'error';

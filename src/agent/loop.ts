@@ -82,22 +82,41 @@ function update(ctx: AgentContext, message: Message): void {
 /**
  * 同一轮里的工具调用分批：连续的只读调用可以并发（互不依赖），
  * 写类调用是屏障，独占执行，保证「读到的就是写之后的」。
+ * 例外：连续的 spawn_agent 合成一批并行派发（并发上限由池控制）——
+ * 子代理之间靠共享的路径锁/全局锁互斥，不需要批间串行。
  */
 export function batchToolCalls(calls: ToolCall[]): ToolCall[][] {
   const batches: ToolCall[][] = [];
   let reads: ToolCall[] = [];
-  for (const call of calls) {
-    if (!isWriteBarrier(call.name)) {
-      reads.push(call);
-      continue;
-    }
+  let spawns: ToolCall[] = [];
+  const flushReads = (): void => {
     if (reads.length > 0) {
       batches.push(reads);
       reads = [];
     }
+  };
+  const flushSpawns = (): void => {
+    if (spawns.length > 0) {
+      batches.push(spawns);
+      spawns = [];
+    }
+  };
+  for (const call of calls) {
+    if (call.name === 'spawn_agent') {
+      flushReads();
+      spawns.push(call);
+      continue;
+    }
+    flushSpawns();
+    if (!isWriteBarrier(call.name)) {
+      reads.push(call);
+      continue;
+    }
+    flushReads();
     batches.push([call]);
   }
-  if (reads.length > 0) batches.push(reads);
+  flushSpawns();
+  flushReads();
   return batches;
 }
 
@@ -312,9 +331,15 @@ export async function runTurn(userText: string, ctx: AgentContext): Promise<void
     }
   } catch (err) {
     const text = err instanceof Error ? err.message : String(err);
-    push(ctx, makeMessage('info', `错误：${text}`));
-    ctx.emit({ type: 'error', text });
-    ctx.emit({ type: 'status', text: '' });
+    // 取消与错误用不同前缀：子代理据此区分「用户取消」与「执行失败」
+    if (ctx.signal?.aborted) {
+      push(ctx, makeMessage('info', `已取消：${text}`));
+      ctx.emit({ type: 'status', text: '已取消' });
+    } else {
+      push(ctx, makeMessage('info', `错误：${text}`));
+      ctx.emit({ type: 'error', text });
+      ctx.emit({ type: 'status', text: '' });
+    }
   } finally {
     ctx.emit({ type: 'done' });
   }
