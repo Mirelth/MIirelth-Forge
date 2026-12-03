@@ -1,0 +1,715 @@
+package mcpext
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+)
+
+const protocolVersion = "2024-11-05"
+
+type ServerConfig struct {
+	Command string            `json:"command,omitempty"`
+	Args    []string          `json:"args,omitempty"`
+	Env     map[string]string `json:"env,omitempty"`
+	URL     string            `json:"url,omitempty"`
+	Trust   string            `json:"trust,omitempty"` // "read" | "all"
+}
+
+type mcpFile struct {
+	Servers map[string]ServerConfig `json:"servers"`
+}
+
+type ToolSpec struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	InputSchema json.RawMessage `json:"inputSchema,omitempty"`
+}
+
+type ResourceSpec struct {
+	URI         string `json:"uri"`
+	Name        string `json:"name,omitempty"`
+	Description string `json:"description,omitempty"`
+	MimeType    string `json:"mimeType,omitempty"`
+}
+
+type PromptArg struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Required    bool   `json:"required,omitempty"`
+}
+
+type PromptSpec struct {
+	Name        string      `json:"name"`
+	Description string      `json:"description,omitempty"`
+	Arguments   []PromptArg `json:"arguments,omitempty"`
+}
+
+// ---- Project-level SHA-256 trust gate ----
+
+func projectFile(cfg config.Config) string { return filepath.Join(cfg.Cwd, ".forge", "mcp.json") }
+func globalFile(cfg config.Config) string  { return filepath.Join(cfg.DataDir, "mcp.json") }
+func trustFile(cfg config.Config) string   { return filepath.Join(cfg.DataDir, "trusted-mcp.json") }
+
+func projectHash(cfg config.Config) (string, bool) {
+	raw, err := os.ReadFile(projectFile(cfg))
+	if err != nil {
+		return "", false
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), true
+}
+
+func trustKey(p string) string {
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		p = r
+	}
+	if a, err := filepath.Abs(p); err == nil {
+		return a
+	}
+	return p
+}
+
+func ProjectTrusted(cfg config.Config) bool {
+	hash, ok := projectHash(cfg)
+	if !ok {
+		return true
+	}
+	raw, err := os.ReadFile(trustFile(cfg))
+	if err != nil {
+		return false
+	}
+	var m map[string]string
+	if json.Unmarshal(raw, &m) != nil {
+		return false
+	}
+	return m[trustKey(projectFile(cfg))] == hash
+}
+
+func TrustProject(cfg config.Config) bool {
+	hash, ok := projectHash(cfg)
+	if !ok {
+		return false
+	}
+	m := map[string]string{}
+	if raw, err := os.ReadFile(trustFile(cfg)); err == nil {
+		_ = json.Unmarshal(raw, &m)
+	}
+	m[trustKey(projectFile(cfg))] = hash
+	_ = os.MkdirAll(cfg.DataDir, 0o700)
+	data, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return false
+	}
+	return os.WriteFile(trustFile(cfg), append(data, '\n'), 0o600) == nil
+}
+
+func readServerFile(file string) map[string]ServerConfig {
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		return nil
+	}
+	var mf mcpFile
+	if json.Unmarshal(raw, &mf) != nil {
+		return nil
+	}
+	out := map[string]ServerConfig{}
+	for name, sc := range mf.Servers {
+		if sc.Command == "" && sc.URL == "" {
+			continue
+		}
+		out[name] = sc
+	}
+	return out
+}
+
+func PendingProjectNotice(cfg config.Config) string {
+	if ProjectTrusted(cfg) {
+		return ""
+	}
+	entries := readServerFile(projectFile(cfg))
+	if len(entries) == 0 {
+		return ""
+	}
+	var lines []string
+	for name, sc := range entries {
+		if sc.Command != "" {
+			lines = append(lines, fmt.Sprintf("  %s: %s %s", name, sc.Command, strings.Join(sc.Args, " ")))
+		} else {
+			lines = append(lines, fmt.Sprintf("  %s: %s", name, sc.URL))
+		}
+	}
+	return fmt.Sprintf("项目 .forge/mcp.json 定义了 %d 个未信任 MCP 服务器：\n%s", len(entries), strings.Join(lines, "\n"))
+}
+
+func LoadServers(cfg config.Config) map[string]ServerConfig {
+	out := map[string]ServerConfig{}
+	for k, v := range readServerFile(globalFile(cfg)) {
+		out[k] = v
+	}
+	if ProjectTrusted(cfg) {
+		for k, v := range readServerFile(projectFile(cfg)) {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// ---- Stdio JSON-RPC Client ----
+
+type rpcResponse struct {
+	ID     int             `json:"id"`
+	Result json.RawMessage `json:"result"`
+	Error  *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+type Client struct {
+	mu      sync.Mutex
+	name    string
+	cfg     ServerConfig
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	nextID  int
+	pending map[int]chan rpcResponse
+	closed  bool
+}
+
+func NewClient(name string, cfg ServerConfig) *Client {
+	return &Client{
+		name:    name,
+		cfg:     cfg,
+		nextID:  1,
+		pending: map[int]chan rpcResponse{},
+	}
+}
+
+func (c *Client) Connect(ctx context.Context) error {
+	if c.cfg.Command == "" {
+		return fmt.Errorf("MCP 服务器 %s 缺少 command", c.name)
+	}
+	cmd := exec.Command(c.cfg.Command, c.cfg.Args...)
+	if len(c.cfg.Env) > 0 {
+		env := append([]string{}, os.Environ()...)
+		for k, v := range c.cfg.Env {
+			env = append(env, k+"="+v)
+		}
+		cmd.Env = env
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	c.cmd = cmd
+	c.stdin = stdin
+	go c.readLoop(stdout)
+	go func() {
+		_ = cmd.Wait()
+		c.closePending()
+	}()
+
+	if _, err := c.call(ctx, "initialize", map[string]any{
+		"protocolVersion": protocolVersion,
+		"capabilities":    map[string]any{},
+		"clientInfo":      map[string]any{"name": "forge-go", "version": "0.3.0"},
+	}); err != nil {
+		_ = c.Close()
+		return err
+	}
+	_ = c.notify("notifications/initialized", map[string]any{})
+	return nil
+}
+
+func (c *Client) closePending() {
+	c.mu.Lock()
+	c.closed = true
+	for id, ch := range c.pending {
+		close(ch)
+		delete(c.pending, id)
+	}
+	c.mu.Unlock()
+}
+
+func (c *Client) readLoop(r io.Reader) {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var resp rpcResponse
+		if json.Unmarshal([]byte(line), &resp) != nil || resp.ID == 0 {
+			continue
+		}
+		c.mu.Lock()
+		ch := c.pending[resp.ID]
+		delete(c.pending, resp.ID)
+		c.mu.Unlock()
+		if ch != nil {
+			ch <- resp
+			close(ch)
+		}
+	}
+	c.closePending()
+}
+
+func (c *Client) notify(method string, params any) error {
+	raw, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.stdin == nil {
+		return fmt.Errorf("MCP %s 已关闭", c.name)
+	}
+	_, err := c.stdin.Write(append(raw, '\n'))
+	return err
+}
+
+func (c *Client) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, fmt.Errorf("MCP %s 已断开", c.name)
+	}
+	id := c.nextID
+	c.nextID++
+	ch := make(chan rpcResponse, 1)
+	c.pending[id] = ch
+	c.mu.Unlock()
+
+	raw, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+	c.mu.Lock()
+	var writeErr error
+	if c.stdin != nil && !c.closed {
+		_, writeErr = c.stdin.Write(append(raw, '\n'))
+	} else {
+		writeErr = fmt.Errorf("MCP %s 未连接", c.name)
+	}
+	c.mu.Unlock()
+	if writeErr != nil {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+		return nil, writeErr
+	}
+
+	tCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	select {
+	case resp, ok := <-ch:
+		if !ok {
+			return nil, fmt.Errorf("MCP %s 连接中断", c.name)
+		}
+		if resp.Error != nil {
+			return nil, fmt.Errorf("MCP %s: %s", c.name, resp.Error.Message)
+		}
+		return resp.Result, nil
+	case <-tCtx.Done():
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+		return nil, fmt.Errorf("MCP %s 调用 %s 超时", c.name, method)
+	}
+}
+
+func (c *Client) ListTools(ctx context.Context) ([]ToolSpec, error) {
+	res, err := c.call(ctx, "tools/list", map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	var out struct {
+		Tools []ToolSpec `json:"tools"`
+	}
+	if err := json.Unmarshal(res, &out); err != nil {
+		return nil, err
+	}
+	return out.Tools, nil
+}
+
+func (c *Client) CallTool(ctx context.Context, name string, args json.RawMessage) (string, bool, error) {
+	var parsed any = map[string]any{}
+	if len(args) > 0 {
+		_ = json.Unmarshal(args, &parsed)
+	}
+	res, err := c.call(ctx, "tools/call", map[string]any{"name": name, "arguments": parsed})
+	if err != nil {
+		return "", true, err
+	}
+	var out struct {
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+		IsError bool `json:"isError"`
+	}
+	if json.Unmarshal(res, &out) != nil || len(out.Content) == 0 {
+		return string(res), false, nil
+	}
+	var parts []string
+	for _, item := range out.Content {
+		if item.Text != "" {
+			parts = append(parts, item.Text)
+		}
+	}
+	return strings.Join(parts, "\n"), out.IsError, nil
+}
+
+func (c *Client) ListResources(ctx context.Context) ([]ResourceSpec, error) {
+	res, err := c.call(ctx, "resources/list", map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	var out struct {
+		Resources []ResourceSpec `json:"resources"`
+	}
+	if err := json.Unmarshal(res, &out); err != nil {
+		return nil, err
+	}
+	return out.Resources, nil
+}
+
+func (c *Client) ReadResource(ctx context.Context, uri string) (string, error) {
+	res, err := c.call(ctx, "resources/read", map[string]any{"uri": uri})
+	if err != nil {
+		return "", err
+	}
+	var out struct {
+		Contents []struct {
+			URI      string `json:"uri"`
+			MimeType string `json:"mimeType"`
+			Text     string `json:"text"`
+			Blob     string `json:"blob"`
+		} `json:"contents"`
+	}
+	if err := json.Unmarshal(res, &out); err != nil {
+		return string(res), nil
+	}
+	var parts []string
+	for _, item := range out.Contents {
+		if item.Text != "" {
+			parts = append(parts, item.Text)
+		} else if item.Blob != "" {
+			parts = append(parts, fmt.Sprintf("[binary %s (%d bytes base64)]", item.MimeType, len(item.Blob)))
+		}
+	}
+	return strings.Join(parts, "\n"), nil
+}
+
+func (c *Client) ListPrompts(ctx context.Context) ([]PromptSpec, error) {
+	res, err := c.call(ctx, "prompts/list", map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	var out struct {
+		Prompts []PromptSpec `json:"prompts"`
+	}
+	if err := json.Unmarshal(res, &out); err != nil {
+		return nil, err
+	}
+	return out.Prompts, nil
+}
+
+func (c *Client) GetPrompt(ctx context.Context, name string, args map[string]string) (string, error) {
+	res, err := c.call(ctx, "prompts/get", map[string]any{"name": name, "arguments": args})
+	if err != nil {
+		return "", err
+	}
+	var out struct {
+		Description string `json:"description"`
+		Messages    []struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(res, &out); err != nil {
+		return string(res), nil
+	}
+	var lines []string
+	if out.Description != "" {
+		lines = append(lines, out.Description)
+	}
+	for _, m := range out.Messages {
+		var txt struct {
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(m.Content, &txt) == nil && txt.Text != "" {
+			lines = append(lines, fmt.Sprintf("[%s] %s", m.Role, txt.Text))
+		} else {
+			lines = append(lines, fmt.Sprintf("[%s] %s", m.Role, string(m.Content)))
+		}
+	}
+	return strings.Join(lines, "\n"), nil
+}
+
+func (c *Client) Close() error {
+	c.closePending()
+	if c.stdin != nil {
+		_ = c.stdin.Close()
+	}
+	if c.cmd != nil && c.cmd.Process != nil {
+		_ = c.cmd.Process.Kill()
+	}
+	return nil
+}
+
+// ---- Manager bridging MCP tools + resources + prompts into synth.Tool ----
+
+type ServerState struct {
+	Name      string
+	Config    ServerConfig
+	Client    *Client
+	Tools     []ToolSpec
+	Resources []ResourceSpec
+	Prompts   []PromptSpec
+}
+
+type Manager struct {
+	mu      sync.RWMutex
+	Servers map[string]*ServerState
+	Status  []string
+}
+
+func NewManager(ctx context.Context, cfg config.Config) *Manager {
+	m := &Manager{Servers: map[string]*ServerState{}}
+	if notice := PendingProjectNotice(cfg); notice != "" {
+		m.Status = append(m.Status, notice)
+	}
+	configs := LoadServers(cfg)
+	for name, sc := range configs {
+		client := NewClient(name, sc)
+		if err := client.Connect(ctx); err != nil {
+			m.Status = append(m.Status, fmt.Sprintf("MCP %s 连接失败：%v", name, err))
+			continue
+		}
+		tools, _ := client.ListTools(ctx)
+		resources, _ := client.ListResources(ctx)
+		prompts, _ := client.ListPrompts(ctx)
+		m.Servers[name] = &ServerState{
+			Name:      name,
+			Config:    sc,
+			Client:    client,
+			Tools:     tools,
+			Resources: resources,
+			Prompts:   prompts,
+		}
+		m.Status = append(m.Status, fmt.Sprintf("MCP %s 已连接（%d tools, %d resources, %d prompts）",
+			name, len(tools), len(resources), len(prompts)))
+	}
+	return m
+}
+
+func (m *Manager) Close() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, s := range m.Servers {
+		_ = s.Client.Close()
+	}
+	m.Servers = map[string]*ServerState{}
+}
+
+func safeID(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
+}
+
+type ToolEntry struct {
+	Tool     synth.Tool
+	ReadOnly bool
+}
+
+func (m *Manager) SynthTools() []ToolEntry {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []ToolEntry
+	for _, s := range m.Servers {
+		readOnly := s.Config.Trust == "read"
+		for _, t := range s.Tools {
+			spec := t
+			srv := s
+			id := fmt.Sprintf("mcp__%s__%s", safeID(srv.Name), spec.Name)
+			params := spec.InputSchema
+			if len(params) == 0 {
+				params = json.RawMessage(`{"type":"object","properties":{}}`)
+			}
+			out = append(out, ToolEntry{
+				ReadOnly: readOnly,
+				Tool: &fnTool{
+					name:   id,
+					desc:   fmt.Sprintf("[MCP %s] %s", srv.Name, spec.Description),
+					params: params,
+					fn: func(ctx context.Context, args json.RawMessage) (*synth.ToolResult, error) {
+						txt, isErr, err := srv.Client.CallTool(ctx, spec.Name, args)
+						if err != nil {
+							return synth.NewToolErrorResult(err.Error()), nil
+						}
+						if isErr {
+							return synth.NewToolErrorResult(txt), nil
+						}
+						return synth.NewToolResult(txt), nil
+					},
+				},
+			})
+		}
+	}
+	if len(m.Servers) > 0 {
+		out = append(out,
+			ToolEntry{ReadOnly: true, Tool: m.listResourcesTool()},
+			ToolEntry{ReadOnly: true, Tool: m.readResourceTool()},
+			ToolEntry{ReadOnly: true, Tool: m.listPromptsTool()},
+			ToolEntry{ReadOnly: true, Tool: m.getPromptTool()},
+		)
+	}
+	return out
+}
+
+func (m *Manager) listResourcesTool() synth.Tool {
+	return &fnTool{
+		name:   "mcp_list_resources",
+		desc:   "列出已连接 MCP 服务器提供的 resources。",
+		params: json.RawMessage(`{"type":"object","properties":{}}`),
+		fn: func(ctx context.Context, _ json.RawMessage) (*synth.ToolResult, error) {
+			m.mu.RLock()
+			defer m.mu.RUnlock()
+			var lines []string
+			for name, s := range m.Servers {
+				res, err := s.Client.ListResources(ctx)
+				if err != nil {
+					continue
+				}
+				for _, r := range res {
+					lines = append(lines, fmt.Sprintf("[%s] %s (%s) - %s", name, r.URI, r.Name, r.Description))
+				}
+			}
+			if len(lines) == 0 {
+				return synth.NewToolResult("没有可用 MCP resource"), nil
+			}
+			return synth.NewToolResult(strings.Join(lines, "\n")), nil
+		},
+	}
+}
+
+func (m *Manager) readResourceTool() synth.Tool {
+	return &fnTool{
+		name:   "mcp_read_resource",
+		desc:   "读取指定 MCP 服务器的 resource 内容。",
+		params: json.RawMessage(`{"type":"object","properties":{"server":{"type":"string"},"uri":{"type":"string"}},"required":["server","uri"]}`),
+		fn: func(ctx context.Context, raw json.RawMessage) (*synth.ToolResult, error) {
+			var p struct {
+				Server string `json:"server"`
+				URI    string `json:"uri"`
+			}
+			if err := json.Unmarshal(raw, &p); err != nil || p.Server == "" || p.URI == "" {
+				return synth.NewToolErrorResult("需要 server 和 uri 参数"), nil
+			}
+			m.mu.RLock()
+			s := m.Servers[p.Server]
+			m.mu.RUnlock()
+			if s == nil {
+				return synth.NewToolErrorResult("未知 MCP 服务器：" + p.Server), nil
+			}
+			txt, err := s.Client.ReadResource(ctx, p.URI)
+			if err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			return synth.NewToolResult(txt), nil
+		},
+	}
+}
+
+func (m *Manager) listPromptsTool() synth.Tool {
+	return &fnTool{
+		name:   "mcp_list_prompts",
+		desc:   "列出已连接 MCP 服务器提供的 prompts 模板。",
+		params: json.RawMessage(`{"type":"object","properties":{}}`),
+		fn: func(ctx context.Context, _ json.RawMessage) (*synth.ToolResult, error) {
+			m.mu.RLock()
+			defer m.mu.RUnlock()
+			var lines []string
+			for name, s := range m.Servers {
+				ps, err := s.Client.ListPrompts(ctx)
+				if err != nil {
+					continue
+				}
+				for _, p := range ps {
+					lines = append(lines, fmt.Sprintf("[%s] %s - %s", name, p.Name, p.Description))
+				}
+			}
+			if len(lines) == 0 {
+				return synth.NewToolResult("没有可用 MCP prompt"), nil
+			}
+			return synth.NewToolResult(strings.Join(lines, "\n")), nil
+		},
+	}
+}
+
+func (m *Manager) getPromptTool() synth.Tool {
+	return &fnTool{
+		name:   "mcp_get_prompt",
+		desc:   "获取指定 MCP 服务器的 prompt 内容。",
+		params: json.RawMessage(`{"type":"object","properties":{"server":{"type":"string"},"name":{"type":"string"},"arguments":{"type":"object"}},"required":["server","name"]}`),
+		fn: func(ctx context.Context, raw json.RawMessage) (*synth.ToolResult, error) {
+			var p struct {
+				Server    string            `json:"server"`
+				Name      string            `json:"name"`
+				Arguments map[string]string `json:"arguments"`
+			}
+			if err := json.Unmarshal(raw, &p); err != nil || p.Server == "" || p.Name == "" {
+				return synth.NewToolErrorResult("需要 server 和 name 参数"), nil
+			}
+			m.mu.RLock()
+			s := m.Servers[p.Server]
+			m.mu.RUnlock()
+			if s == nil {
+				return synth.NewToolErrorResult("未知 MCP 服务器：" + p.Server), nil
+			}
+			txt, err := s.Client.GetPrompt(ctx, p.Name, p.Arguments)
+			if err != nil {
+				return synth.NewToolErrorResult(err.Error()), nil
+			}
+			return synth.NewToolResult(txt), nil
+		},
+	}
+}
+
+type fnTool struct {
+	name   string
+	desc   string
+	params json.RawMessage
+	fn     func(ctx context.Context, args json.RawMessage) (*synth.ToolResult, error)
+}
+
+func (f *fnTool) Name() string                { return f.name }
+func (f *fnTool) Description() string         { return f.desc }
+func (f *fnTool) Parameters() json.RawMessage { return f.params }
+func (f *fnTool) Execute(ctx context.Context, args json.RawMessage) (*synth.ToolResult, error) {
+	return f.fn(ctx, args)
+}

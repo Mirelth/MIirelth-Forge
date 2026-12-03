@@ -1,0 +1,62 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestRunFlagsAndValidation(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		want int
+	}{
+		{"help short", []string{"-h"}, 0},
+		{"help long", []string{"--help"}, 0},
+		{"version short", []string{"-v"}, 0},
+		{"version long", []string{"--version"}, 0},
+		{"unknown flag", []string{"--does-not-exist"}, 1},
+		{"missing provider val", []string{"--provider"}, 1},
+		{"invalid mode", []string{"--mode", "invalid"}, 1},
+		{"invalid approval", []string{"--approval", "weird"}, 1},
+		{"invalid thinking", []string{"--thinking", "ultra"}, 1},
+		{"invalid context length", []string{"--context-length", "abc"}, 1},
+		{"missing image val", []string{"--image"}, 1},
+		{"missing agui val", []string{"--serve-agui"}, 1},
+		{"bad cwd", []string{"--cwd", filepath.Join(t.TempDir(), "missing-dir"), "-p", "hi"}, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := run(tc.args); got != tc.want {
+				t.Fatalf("run(%v) = %d, want %d", tc.args, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRunDemoPrintAndSelftest(t *testing.T) {
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	// Register Chdir restoration AFTER t.TempDir() so LIFO cleanup leaves
+	// the temp directory before testing.T removes it on Windows.
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	work := filepath.Join(root, "work")
+	home := filepath.Join(root, "home")
+	_ = os.MkdirAll(work, 0o755)
+	_ = os.MkdirAll(home, 0o755)
+	t.Setenv("FORGE_HOME", home)
+
+	if code := run([]string{"--cwd", work, "--provider", "demo", "-y", "-p", "hello"}); code != 0 {
+		t.Fatalf("demo -p exited with %d", code)
+	}
+	if code := run([]string{"--cwd", work, "--provider=demo", "--mode=plan", "--approval=writes", "run", "inspect"}); code != 0 {
+		t.Fatalf("demo run exited with %d", code)
+	}
+	if code := run([]string{"--selftest"}); code != 0 {
+		t.Fatalf("--selftest exited with %d", code)
+	}
+}

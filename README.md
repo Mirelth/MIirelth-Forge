@@ -1,362 +1,151 @@
-# Forge
+# Forge — Powered by Mirelth-Synth v8.0
 
-终端里的 AI 编程助手：全屏 TUI + 多协议大模型流式输出 + 工具调用 + MCP + 子 agent + git 快照回滚。
+**基于 [Mirelth-Synth v8.0](https://github.com/Mirelth/Mirelth-Synth) 构建的零 CGO 单二进制终端 AI 编程助手**
 
-- **零运行时依赖**，源码是 TypeScript，开发时 `node src/main.ts` 直接跑（Node 24 原生类型擦除），发布版走 `dist/`，Node ≥ 20 即可。
-- **多协议**：OpenAI 兼容、Anthropic Messages（带 prompt caching）、Gemini，任意 OpenAI 兼容端点也能接。
-- **能回滚**：写文件前自动在 `refs/forge/checkpoints/*` 建快照，`/undo` 一键还原，不污染 `git log`。
-- **能接入**：MCP 工具、子 agent、`web_fetch`、`repo_map`，也可以写一个 `.md` 文件给自己加斜杠命令。
+Forge 将 **Mirelth-Synth v8.0** 的工业级 Agent 运行时、弹性多模型路由、SQLite 持久化记忆、Ed25519 签名 WASM 沙箱与 AG-UI/A2A 协议能力，落地为开箱即用的单个原生可执行文件。无需 Node/Python 运行时，不依赖 CGO，下载即用。
+
+---
+
+## 核心架构
+
+```mermaid
+flowchart TB
+    UI["交互层：全屏终端 TUI / 行式 REPL (--no-tui) / 非交互 run (-p) / AG-UI SSE (--serve-agui)"]
+    CAP["Forge 工程能力层：Plan/Build 模式门控 · 彩色 Diff 授权弹窗 · @文件/图片上下文 · 非线性会话树 (/fork /checkout) · Git 影子快照 (/undo)"]
+    EXT["扩展与安全层：双语义命令沙箱 · Ed25519 签名 WASM 插件 · 信任门控 MCP · 常驻多语言 LSP (TS/Py/Go/Rust)"]
+    SYNTH["Mirelth-Synth v8.0 运行时底座：10+ ResilientProvider · CapabilityAgent EventsSeq · FileLockManager · Pool 子代理池 · SQLite Memory · wazero"]
+
+    UI --> CAP --> EXT --> SYNTH
+```
+
+---
+
+## 为什么选择 Forge × Mirelth-Synth v8.0
+
+| 维度 | Forge (Synth v8.0 底座) | Claude Code | OpenCode | Codex CLI | Pi |
+| --- | --- | --- | --- | --- | --- |
+| **交付形态** | **零 CGO 单个静态二进制** | Node/Native 安装 | Go/TS | Rust 二进制 | Node 包 |
+| **模型底座与容灾** | **10+ Synth Provider + 熔断重试** | Anthropic 为主 | 多家兼容 | OpenAI 为主 | 多家兼容 |
+| **扩展沙箱** | **OS 沙箱 + Ed25519 签名 WASM (`wazero`) + SHA-256 信任 MCP** | MCP / Hook | MCP / LSP | Seatbelt / Landlock | JS Extension |
+| **会话与回滚** | **非线性分支树 (`/tree`/`/fork`/`/checkout`) + Git 影子快照与旁路 `.env` 同步回退** | 线性会话 + 检查点 | 会话历史 + Undo | 线性会话 | 树状会话 |
+| **代码反馈** | **全屏 TUI Diff 弹窗 + 常驻热启动多语言 LSP 增量 `didChange` 诊断** | TUI + LSP | TUI + LSP | TUI | 极简 TUI |
+| **远程与生态协议** | **原生一键输出 `--serve-agui` SSE 协议** | 封闭 CLI | Server 模式 | 封闭 CLI | RPC |
+
+---
 
 ## 安装
 
+### 1. 下载预编译单二进制（推荐）
+
+从 [GitHub Releases](../../releases) 下载对应平台（`linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64`、`windows/amd64`、`windows/arm64`）压缩包，解压即可直接运行 `forge` / `forge.exe`，无需任何运行时依赖。
+
+### 2. 从源码构建（需要 Go 1.26+）
+
 ```bash
-npm i -g mlirelth-forge
-forge --version
+git clone https://github.com/Mirelth/MIirelth-Forge.git && cd MIirelth-Forge
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/forge ./cmd/forge
+./bin/forge --version
 ```
 
-或者从源码跑（不需要编译）：
+> 亦可通过 `go install github.com/Mirelth/Mirelth-Forge/cmd/forge@latest` 安装（需 Go module 路径与仓库大小写对齐后生效）。
 
-```bash
-git clone <repo> && cd Mlirelth-Forge
-node --version            # 需要 >= 23.6，推荐 24
-npm run dev               # 内置 mock 模型，离线演示完整链路
-```
+---
 
 ## 快速开始
 
 ```bash
-# 1. 离线体验：内置 mock 模型，不联网、不需要密钥
-forge --provider mock
+# 1. 零密钥离线体验（内置 Synth DemoProvider，全链路本地可跑）
+forge --provider demo
 
-# 2. 接真实模型
+# 2. 运行零网络离线自检（验证路径沙箱、WASM 验签、Git 快照、Plan 门控、AG-UI 等 10 项核心能力）
+forge --selftest
+
+# 3. 接入真实大模型启动全屏 TUI
 export FORGE_API_KEY=sk-...
 forge
 
-# 3. 换服务商
-forge --provider anthropic                  # 需要 ANTHROPIC_API_KEY
-forge --provider gemini                     # 需要 GEMINI_API_KEY
-forge --provider deepseek                   # 需要 DEEPSEEK_API_KEY
+# 4. 切换 10+ Synth Provider（环境变量只从进程环境读取，不落盘 config.json）
+forge --provider anthropic                   # ANTHROPIC_API_KEY
+forge --provider gemini                      # GEMINI_API_KEY
+forge --provider deepseek                    # DEEPSEEK_API_KEY
+forge --provider qwen                        # DASHSCOPE_API_KEY
+forge --provider glm                         # ZHIPU_API_KEY
 forge --provider ollama --model qwen2.5-coder:7b
 forge --base-url http://localhost:8000/v1 --model my-model
 
-# 4. 单次执行，结果进管道
-forge run "解释一下这个仓库的结构" | less
-echo "找出所有 TODO" | forge -p        # -p 不带问题文本时从 stdin 读
+# 5. 带多模态图片或代码引用单次执行（适合脚本 / 管道）
+forge --image screenshot.png run "结合截图和 @internal/runtime/engine.go 定位布局问题"
+echo "扫描仓库中的潜在竞态" | forge -p
+
+# 6. 启动标准 AG-UI SSE HTTP 服务（同时提供 /healthz 与 /agui）
+forge --serve-agui :8090
 ```
 
-第一次运行会在 `~/.forge/` 下创建 `config.json` 与 `sessions/`。密钥**只从环境变量读取**，不写入配置文件。
+首次运行会在 `~/.forge/`（可通过 `FORGE_HOME` 覆盖）创建 `config.json` 与 `memory.db`。API 密钥仅从环境变量读取，不会写入配置文件。
 
-## 服务商与协议
-
-| provider | 协议 | 默认模型 | 密钥环境变量 |
-| --- | --- | --- | --- |
-| `openai` | OpenAI 兼容 | `gpt-4o-mini` | `OPENAI_API_KEY` |
-| `anthropic` | Anthropic Messages | `claude-sonnet-4-5` | `ANTHROPIC_API_KEY` |
-| `gemini` | Gemini generateContent | `gemini-2.5-pro` | `GEMINI_API_KEY` |
-| `deepseek` | OpenAI 兼容 | `deepseek-chat` | `DEEPSEEK_API_KEY` |
-| `moonshot` | OpenAI 兼容 | `kimi-k2-0711-preview` | `MOONSHOT_API_KEY` |
-| `ollama` | OpenAI 兼容 | `qwen2.5-coder:7b` | — |
-| `mock` | 内置离线 | `mock-1` | — |
-
-Anthropic 协议会自动在 system 块与最后一条工具结果上打 `cache_control: ephemeral`，长会话能命中提示缓存。
-
-## 配置
-
-优先级：命令行参数 > 环境变量 > `~/.forge/config.json` > 内置默认值。
-
-| 环境变量 | 说明 |
-| --- | --- |
-| `FORGE_API_KEY` / `OPENAI_API_KEY` | API 密钥；`anthropic` / `gemini` / `deepseek` / `moonshot` 也认各自的环境变量 |
-| `FORGE_BASE_URL` / `OPENAI_BASE_URL` | 接口地址 |
-| `FORGE_MODEL` | 模型名 |
-| `FORGE_PROVIDER` | 服务商 |
-| `FORGE_HOME` | 数据目录，默认 `~/.forge` |
-
-```bash
-forge --init-config     # 生成配置模板
-```
-
-```json
-{
-  "provider": "openai",
-  "baseURL": "https://api.openai.com/v1",
-  "model": "gpt-4o-mini",
-  "approval": "writes",
-  "maxSteps": 32,
-  "systemPrompt": ""
-}
-```
-
-项目根目录放 `AGENTS.md`（也支持 `FORGE.md` / `CLAUDE.md` / `.forge/AGENTS.md`），会自动注入系统提示。
-
-## 工具
-
-| 工具 | 说明 | 需要授权 |
-| --- | --- | --- |
-| `read_file` | 带行号读取，支持 offset/limit | 否 |
-| `list_dir` | 列目录 | 否 |
-| `glob` | `src/**/*.ts` 这类模式查找 | 否 |
-| `grep` | 正则搜索文件内容 | 否 |
-| `repo_map` | 按顶层目录列出仓库结构与顶层声明 | 否 |
-| `web_fetch` | 抓 URL 转纯文本，拒绝内网与回环地址（重定向逐跳校验 + DNS 解析校验） | 否 |
-| `web_search` | 搜索互联网返回标题/链接/摘要；默认免密钥（DDG，不通自动降级必应网页），可选 Brave/Bing API | 否 |
-| `diagnostics` | 用 LSP 检查单文件编译/类型错误（ts/js/py），改完代码快速验证 | 否 |
-| `use_skill` | 加载技能完整指令与附带资源（模型按任务自主调用） | 否 |
-| `spawn_agent` | 派发独立上下文的子 agent | 否（子 agent 的写操作照常询问） |
-| `write_file` | 创建/覆盖文件 | 是 |
-| `edit_file` | 替换一段文本；缩进有差异时自动模糊匹配 | 是 |
-| `apply_patch` | 按 unified diff 改多处/多文件 | 是 |
-| `bash` | 在工作目录执行命令，默认 120s 超时；平台支持时在 OS 级沙箱中运行（默认断网，`network=true` 放行） | 是 |
-
-- 所有文件工具都限制在工作目录内，`../` 与绝对路径逃逸会被拒绝；指向工作目录外的符号链接/junction 同样被拒绝（realpath 校验，读写都拦）。
-- `edit_file` 在 `old_str` 命中多处时会列出每一处的行号与上下文；跨多处或多文件请用 `apply_patch`，它的任一 hunk 落不了位就整体不写入。
-- `write_file` 缺 `content`、`edit_file` 缺 `new_str` 会直接报错且不落盘——避免模型漏参数把文件清空。要建空文件传 `content: ""`，要删除一段传 `new_str: ""`。
-- 模型输出被长度上限截断时会给一条提示，并让模型在下一轮知道自己上一段没写完。
-- 同一个失败调用（相同工具 + 相同参数，且期间没有任何成功的写操作）第 2 次出现时会被跳过，提示里带上一次的错误与替代方向；改过文件之后的重试不受影响。
-
-## OS 级命令沙箱
-
-`bash` 命令在机制可用的平台上被包进内核强制的边界（对齐 Codex CLI 的沙箱思路）：
-
-| 平台 | 机制 | 边界 |
-| --- | --- | --- |
-| macOS | `sandbox-exec`（Seatbelt） | 默认拒绝；可写=工作目录+临时目录；网络默认禁止 |
-| Linux | `bubblewrap`（bwrap） | 系统目录只读挂载；可写=工作目录+私有 /tmp；`--unshare-net` 断网 |
-| Windows | 无等价轻量机制 | **不假装能沙箱**：明确提示降级，安全依赖审批与快照 |
-
-- 配置 `"sandbox": false` 可关闭；`"sandboxNetwork": true` 全局放行网络。
-- 单条命令确需联网（装依赖、git push）时模型会传 `network=true`。
-- 机制缺失时自动降级为无沙箱并在输出注明，绝不静默假装已隔离。
-- 自检会在沙箱里尝试越界写文件，必须被内核拒绝才算通过（仅 macOS/Linux 实测）。
-
-## Skills
-
-对齐 Claude Code 的 Agent Skills：技能是**模型自主决定何时使用**的能力包，区别于用户手动触发的 `/` 命令。
-
-存放位置（项目级同名覆盖全局）：
-
-| 形式 | 位置 |
-| --- | --- |
-| 目录（可附带脚本/资源） | `~/.forge/skills/<名称>/SKILL.md` 或 `<项目>/.forge/skills/<名称>/SKILL.md` |
-| 单文件（无资源） | `~/.forge/skills/<名称>.md` 或 `<项目>/.forge/skills/<名称>.md` |
-
-```markdown
-<!-- .forge/skills/code-review/SKILL.md -->
 ---
-name: code-review
-description: 按团队规范做代码审查，输出按严重程度排序的问题清单
+
+## 全屏终端 TUI 与快捷键
+
+直接运行 `forge` 默认进入零 CGO 全屏备用屏幕 TUI（支持 Windows Terminal / macOS / Linux，也可通过 `--no-tui` 回退为轻量行式 REPL）：
+
+| 快捷键 | 作用 |
+| --- | --- |
+| `Tab` | 触发或切换 `@文件/@目录/@图片` 模糊补全与 `/斜杠命令` 自动补全 |
+| `↑` / `↓` | 在补全弹窗中选择候选；弹窗关闭时浏览历史输入 |
+| `Enter` | 补全弹窗打开时确认选中项；否则提交消息或执行斜杠命令 |
+| `Ctrl+P` / `Shift+Tab` | 在 Build（可读写）与 Plan（只读规划）模式间即时切换（弹窗打开时 `Shift+Tab` 向上切换候选） |
+| `Ctrl+T` | 展开 / 折叠模型推理思考过程（Thinking） |
+| `PgUp` / `PgDn` / 鼠标滚轮 | 上下滚动历史对话流；`End` 回到最新输出 |
+| `Ctrl+L` | 清空屏幕视图（不销毁后台非线性会话树与快照） |
+| `Ctrl+C` / `Esc` | 推理期间中止本轮生成；空闲时双击 `Ctrl+C` 或按 `Ctrl+D` 退出 |
+
+遇到需要授权的写文件或危险 Bash 操作时，TUI 底部会弹出彩色 **Diff 预览授权框**：按 `y` 允许、按 `n`/`Esc` 拒绝、按 `a` 本会话记住精确/目录规则、按 `s` 持久化到项目 `.forge/permissions.json`。
+
 ---
-审查步骤：
-1. 先读附带资源 template.md 了解输出格式（use_skill resource="template.md"）
-2. ……
-```
 
-- **渐进披露**：系统提示只注入名称+描述清单；任务匹配时模型调用 `use_skill` 加载完整正文，不浪费上下文。
-- 附带资源用 `use_skill name="..." resource="相对路径"` 读取，路径限制在技能目录内（越界拒绝），二进制与超大文件拒绝。
-- frontmatter 可选；没有 description 时取正文首行。技能名只允许小写字母/数字/`-`/`_`。
+## 交互斜杠命令
 
-## Hooks
-
-在工具执行前后跑你自己的脚本（对齐 Claude Code / Codex 的钩子机制）。配置放 `~/.forge/hooks.json`（全局）或 `<项目>/.forge/hooks.json`（项目级覆盖）：
-
-```json
-{
-  "PreToolUse":  [{ "matcher": "bash", "command": "node guard.js" }],
-  "PostToolUse": [{ "matcher": "write_file|edit_file", "command": "node lint.js" }]
-}
-```
-
-- 钩子进程从 stdin 收到 `{ event, tool, args, cwd, result? }` JSON。
-- `PreToolUse` 退出码非 0 → **拦截**该调用，输出作为原因反馈给模型（不建快照、不执行）。
-- `PostToolUse` 只通知不拦截，stdout 作为附注给模型（例如自动 lint 反馈）。
-- `matcher` 是工具名正则，缺省匹配全部；每个钩子默认 10s 超时，超时会终止整棵进程树。
-- **项目级配置需要显式信任**：`.forge/hooks.json` 来自仓库本身，首次使用时 TUI 会列出全部钩子命令请用户确认（或 `/hooks-trust`）；内容变更后信任自动失效。未信任的项目级钩子不执行，只附注说明。全局 `~/.forge/hooks.json` 是用户自己写的，不需要信任流程。
-
-## LSP 诊断
-
-`diagnostics` 工具按需拉起语言服务器，把编译/类型错误喂回模型（对齐 OpenCode）：
-
-- `.ts/.tsx/.js/.jsx` → `typescript-language-server`；`.py` → `pyright-langserver`。
-- 优先用项目 `node_modules/.bin` 里的服务器，其次全局 PATH；缺失时给出安装命令，不假装诊断过。
-- 零依赖实现 JSON-RPC 客户端；Windows 上处理了 tsserver 的 URI 盘符大小写与进程树清理。
-
-## 网页搜索
-
-`web_search` 免密钥可用：DuckDuckGo HTML 端点优先，网络不通（部分区域被墙）自动降级必应网页解析。设置 `BRAVE_API_KEY` 或 `BING_API_KEY` 可换 JSON API 后端。所有请求复用内网黑名单 + DNS 校验 + 重定向逐跳校验。
-
-## 授权
-
-三种模式：`--approval writes`（默认，仅写操作询问）、`all`（全部询问）、`never`（全自动，`-y` 等价）。
-
-按 `a`（本会话始终允许）只记住**当前这一条规则**，不会放开整个会话：
-
-| 工具 | 规则示例 |
+| 命令 | 说明 |
 | --- | --- |
-| `bash` | `bash:git status*`、`bash:npm test*` |
-| `write_file` / `edit_file` / `apply_patch` | `write:src/**` |
-| MCP 工具 | `mcp:mcp__fs__read_file` |
+| `/plan` / `/build` | 切换到只读规划模式（拦截写工具与非只读 Bash）或可读写执行模式 |
+| `/setup`（或 `Ctrl+G`） | 打开交互式环境引导向导（服务商 / API Key / 接口地址 / 上下文长度 / 思考强度） |
+| `/thinking <级别>` | 查看或热切换思考强度（`off` / `low` / `medium` / `high`） |
+| `/context <长度>` | 查看或设置上下文窗口预算（`32k` / `64k` / `128k` / `200k` / `1M`） |
+| `/agents` | 查看内置（`explorer`/`architect`/`coder`/`reviewer`/`tester`）与 `.forge/agents/*.md` 自定义子代理角色 |
+| `/team <目标>`（别名 `/swarm`） | 启动多角色子代理团队（规划 → 并发执行 + Worktree 隔离 → Reviewer 交叉审查 → 汇总交付），TUI 实时展示进度看板 |
+| `/team board` / `/team apply <成员>` | 查看子代理共享任务板与消息板，或将隔离 Worktree 改动经快照保护后合回主工作区 |
+| `/debate <议题>` | 调用 Synth v8.0 原生 `NewDebate` 启动正反双代理结构化架构辩论 |
+| `/tree` | 打印当前会话的非线性分支拓扑树 |
+| `/fork <分支> [节点id]` | 从当前 HEAD 或历史节点分叉探索替代技术方案 |
+| `/checkout <分支\|节点id>` | 切换回任意活跃分支或历史节点继续对话 |
+| `/undo [编号] [--keep-chat]` | 从 Git 影子快照 `refs/forge/checkpoints/*` 回滚代码（默认同步回退对话树，原对话保留在 `undo-<id>` 分支） |
+| `/checkpoints` | 列出本会话所有已创建的代码与对话检查点 |
+| `/diff` | 显示当前工作区未提交的彩色 Unified Diff |
+| `/allow [规则] [--save]` | 查看或新增会话/项目级持久化权限规则 |
+| `/deny <规则>` | 撤销会话内授权规则 |
+| `/at <关键词>` | 模糊检索工作区路径（对话中直接输入 `@片段` 即可自动注入文件内容或图片） |
+| `/image <路径>` | 挂载 `png/jpg/webp/gif` 图片到下一条多模态消息（自动路由至 Synth `MultimodalProvider`） |
+| `/mcp` / `/mcp-trust` | 查看 MCP 工具/资源/提示词状态，或按 SHA-256 信任项目级 `.forge/mcp.json` |
+| `/hooks` / `/hooks-trust` | 查看 `PreToolUse` / `PostToolUse` 钩子，或按 SHA-256 信任项目级 `.forge/hooks.json` |
+| `/skills` | 查看 `~/.forge/skills` 与 `.forge/skills` 下已发现的 Agent Skills（按需 `use_skill` 加载） |
+| `/lsp` | 查看常驻多语言 LSP 支持（TS/JS、Python、Go、Rust） |
+| `/wasm` | 查看 `.forge/wasm/` 下已通过 Ed25519 验签的 `wazero` 插件工具 |
+| `/model [名称]` / `/provider <名称>` | 运行时热切换模型与 Synth 服务商 |
+| `/clear` / `/help` / `/quit` | 清屏、查看帮助或保存退出 |
 
-授权框会显示按 `a` 会记住什么。`/allow` 查看或手动新增规则，`/deny` 撤销。规则只活在会话内。
+---
 
-两类调用**不参与模式化记忆**，永远逐条询问：含 shell 操作符的复合命令，以及归一化后越出工作目录的路径（`src/../other/f` 会先按 `..` 归一化再比对，不会匹配 `write:src/**`；盘符/UNC 绝对路径同样不记忆）。
+## 安全与信任边界
 
-命令判定由授权与快照**共用**的分析器完成，按平台 shell 语义：POSIX 双引号内的 `$()`、反引号、`$VAR` 仍会执行/展开，一律按复合处理（单引号内才是字面）；Windows cmd 的单引号不保护操作符，`^` 转义与 `%VAR%` 展开保守按复合处理。规则推导与匹配同时按两种语义判定，跨平台不会互相放行。git/npm/docker 等「子命令决定危险性」的工具带选项时退化为**精确命令**记忆（`git -C . status` 只放行一模一样的命令，不会连带放行 `git push`）；根级文件的写授权也是精确记忆，不扩大为全树。
+- **工作区路径沙箱**：所有读写与符号链接解析（`EvalSymlinks`）均被严格限制在 `--cwd` 工作目录内，阻止目录穿越。
+- **双语义 Shell 命令分析**：同时按 POSIX（双引号内 `$()`/反引号展开）与 Windows `cmd.exe`（`^`/`%VAR%` 与单引号不保护操作符）分析复合命令与高危参数（如 `env`、`fd --exec`、`rg --pre`、`git -C ... push`）。
+- **项目配置 SHA-256 信任门控**：仓库自带的 `.forge/mcp.json` 与 `.forge/permissions.json` 默认隔离，必须人工通过 `/mcp-trust` 或显式授权按内容哈希校验后才允许生效，任何篡改立即失效。
+- **OS 沙箱 + Ed25519 WASM 插件沙箱**：在支持平台上启用 `sandbox-exec`（macOS）与 `bubblewrap`（Linux）；第三方扩展运行在 Synth v8.0 提供的零 CGO `wazero` 沙箱中，加载前强制验证 Ed25519 公钥签名。
 
-## 撤销与快照
+---
 
-写文件、改文件、执行非只读命令之前，Forge 会在 `refs/forge/checkpoints/<N>` 建一个快照。它只碰 `.git` 内部：
+## 历史版本与开源许可
 
-```bash
-$ forge "重构一下 utils"
-  ✓ 已建快照 #12
-
-$ forge /undo
-  已回到快照 #12（恢复 6 个文件，删除 1 个快照后新增的文件）。
-
-$ git log --oneline
-  37bfd8a Initial commit      ← 你的历史干净
-```
-
-- `/checkpoints` 列出本会话的快照，`/undo <编号>` 回到任意一个。每次写入前各建一个快照，不做秒级合并，`/undo` 一次只回滚一次写入。
-- 非 git 目录降级为文件拷贝（`<数据目录>/checkpoints/<会话>/<编号>/`），并记录完整文件清单：拷贝到 5000 个即停，但清单继续完整枚举；恢复时只删除「快照时刻不存在」的新增文件，因体积（>2MB）或数量被跳过拷贝的既有文件绝不误删；清单不完整时不删除任何文件。
-- `node_modules`、`dist`、`build` 这类目录永远不会被删除。
-
-## MCP
-
-配置放在 `~/.forge/mcp.json`（全局）或 `<项目>/.forge/mcp.json`（项目级，同名覆盖全局）：
-
-```json
-{
-  "servers": {
-    "filesystem": {
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."]
-    },
-    "remote": {
-      "url": "https://example.com/mcp",
-      "headers": { "authorization": "Bearer <token>" }
-    }
-  }
-}
-```
-
-- 支持 stdio（换行分隔 JSON-RPC）与 HTTP/SSE 两种传输。
-- 外部工具注册成 `mcp__<服务器>__<工具>`，默认**需要授权**；配置里写 `"trust": "read"` 才当作只读。
-- 服务器崩溃会按 1s/2s/4s 退避重启，60 秒内最多 3 次；`/mcp` 查看连接状态。
-
-## 子 agent
-
-模型可以调用 `spawn_agent` 把一段独立任务派出去：
-
-```
-  ◆ forge
-    我分两路并行处理。
-
-  ▸ 子 agent #1 · 读 8 文件 · 12s   [Tab 展开]
-  ▸ 子 agent #2 · 读 6 文件 · 9s    [Tab 展开]
-
-    合并后改了 4 个文件，快照 #13。
-```
-
-- 子 agent 有独立上下文，可读写、可跑命令，最后只把结论交回来。
-- 深度固定 1（子 agent 不能再派子 agent），并发上限 3，超出的排队。
-- 两个子 agent 改同一个文件时，写入按路径串行化，不会写出半截文件。
-- 需要授权时冒泡到主会话，提示框标明是哪个子 agent 在要权限。
-
-## 界面与快捷键
-
-| 按键 | 作用 |
-| --- | --- |
-| `Enter` | 发送 |
-| `Ctrl+J` | 输入换行 |
-| `/` | 打开命令面板（随输入实时过滤） |
-| `Tab` | 补全选中的 `/` 命令；没有菜单时展开/收起子 agent |
-| `↑` / `↓` | 输入历史；命令面板打开时切换选中项 |
-| `PageUp` / `PageDown` / 滚轮 | 滚动消息 |
-| `Ctrl+A` / `Ctrl+E` | 行首 / 行尾 |
-| `Ctrl+U` / `Ctrl+W` / `Ctrl+K` | 清空 / 删词 / 删到行尾 |
-| `Esc` | 取消当前生成（或拒绝授权）；正在跑的 `bash` 会被连进程树一起终止 |
-| `Ctrl+C` | 中断；连按两次退出 |
-| `Ctrl+D` | 空输入时退出 |
-
-开启鼠标捕获后，选中文本需要按住 `Shift`（终端惯例）。
-
-## 命令
-
-`/help`、`/commands`、`/new`、`/clear`、`/sessions`、`/resume [id]`、`/compact`、`/cost`、`/allow [规则]`、`/deny <规则>`、`/undo [编号]`、`/checkpoints`、`/mcp`、`/hooks-trust`、`/model [名称]`、`/provider <名称>`、`/config`、`/init`、`/diff`、`/export [文件]`、`/reload`、`/!<命令>`、`/quit`。
-
-### 自定义 `/` 命令
-
-放一个 `.md` 文件就能增加自己的斜杠命令：
-
-| 位置 | 作用范围 |
-| --- | --- |
-| `<项目>/.forge/commands/<名称>.md` | 仅当前项目（同名覆盖全局） |
-| `~/.forge/commands/<名称>.md` | 所有项目 |
-
-```markdown
-<!-- .forge/commands/review.md -->
-> 代码审查
-请审查 $ARGUMENTS，重点看错误处理、边界条件和并发问题。
-先读相关文件，再给出按严重程度排序的具体建议。
-```
-
-文件名即命令名；首行 `> 描述` 可选；正文是发给模型的提示词，`$ARGUMENTS` 替换为参数。新增后用 `/reload` 重新加载。
-
-## 上下文管理
-
-- 每次请求前按模型估算 token 占用（CJK 按 1 token/字，其余 4 字符/token）。
-- 占用 ≥ 80% 自动压缩一次（保留最近消息，把更早的对话压成摘要）；压缩后仍 ≥ 95% 直接给出可读错误，而不是等服务端 400。
-- `maxSteps`（默认 32）到上限时提示「已达到单轮工具调用上限」，不会静默停止。
-- 需要时让模型调用 `repo_map` 建立仓库整体认识，它不自动注入，避免大会话开场的扫描开销。
-
-## 项目结构
-
-```
-src/
-  main.ts            CLI 入口（解析 → 分发）
-  cli/               参数解析、离线自检、非交互执行
-  config/            preset / 环境变量 / 配置文件 / MCP 配置
-  llm/               协议分发、OpenAI / Anthropic / Gemini / mock、SSE、退避重试
-  tools/             fs / search / shell / patch / web / 按路径写锁
-  tools/mcp/         JSON-RPC 客户端、服务器注册与守护
-  agent/             工具循环、子 agent、上下文压缩、token 估算、快照、授权策略
-  session/           会话原子读写
-  tui/               屏幕帧缓冲、Markdown、语法高亮、命令面板
-  util/              显示宽度与折行、路径沙箱
-```
-
-## 开发与验证
-
-```bash
-npm run check        # 离线自检（源码），213 项起（按平台浮动），不需要网络或密钥
-npm run typecheck    # tsc --noEmit
-npm run build        # 编译到 dist/
-npm run check:dist   # 对编译产物跑同一套自检
-```
-
-自检项数按平台略有浮动（Windows 213 项；macOS / 装有 bwrap 的 Linux 会多出符号链接与 OS 沙箱实测项）。git 快照与网络模拟等高风险段各自隔离异常，单段失败不会静默跳过其余检查。
-
-自检覆盖：CJK 宽度与折行、路径沙箱（越界与符号链接逃逸）、编辑策略（模糊匹配 / 多重匹配 / `apply_patch` 多 hunk 与失败不落盘）、快照与恢复（git 与非 git 两条路径）、三家协议的 SSE 拼装与 `cache_control`、退避重试、模式化授权、并行合批与写锁、子 agent 隔离与并发上限、MCP 握手/调用/崩溃重启、`web_fetch` 的内网阻断（含非常规 IP 写法、IPv6 映射地址、重定向逐跳校验、DNS 解析校验）与 HTML 转文本、token 预算与步数上限、Markdown/高亮/增量重绘、OS 沙箱（可用平台实测越界写入被拒，不可用平台诚实降级）、hooks 拦截与附注、`web_search` 的 DDG/Bing 结果解析、LSP 诊断的降级与沙箱约束、skills 加载/覆盖/渐进披露/资源读取与越界防护。快照与自检的 git 调用固定 `core.autocrlf=false` 等配置，不受用户全局 git 配置影响。
-
-CI 在 Ubuntu / macOS / Windows × Node 20 / 22 / 24 上跑 `typecheck + build + check:dist`。
-
-## 已知限制
-
-- OS 沙箱仅 macOS（Seatbelt）/ Linux（bubblewrap）可用；Windows 无等价轻量内核机制，明确降级为审批+快照，不假装隔离。沙箱内默认断网，需要联网的命令要显式 `network=true`。
-- `web_search` 免密钥路径依赖 DDG/必应网页解析，页面结构变化可能导致解析失效；稳定使用建议配 Brave/Bing API 密钥。
-- LSP 诊断需要本机装有对应语言服务器；只覆盖单文件及其可见依赖，不等于全项目检查。
-- 子 agent 深度固定 1，不能嵌套。
-- MCP 只实现 tools，没有 resources / prompts / sampling。
-- 授权规则只在会话内有效，不落盘。
-- `web_fetch` 会在请求前解析域名的全部 A/AAAA 记录并拒绝内网结果，但解析与实际连接之间仍有理论上的 TOCTOU 窗口（DNS rebinding 极速切换），彻底防住需要自定义连接器锁定已校验 IP。
-- 语法高亮不是完整词法分析，多行字符串里的插值会当普通文本。
-- `bash` 的非只读命令一律先建快照；在超大仓库上连续执行会明显变慢。只读白名单只覆盖明确无副作用的形式：带重定向/管道/命令替换、`find -delete`、`git config/remote`、`git branch -D` 等可写形式一律建快照。
-- `edit_file` / `apply_patch` 兼容纯 CRLF 文件：LF 形式的匹配串会先归一化再匹配，写回保持 CRLF。混合换行文件（既有 CRLF 又有裸 LF）不做全局转换，只动命中行。`apply_patch` 落盘中途 IO 失败会回滚已写入的文件。
-- 并发授权请求会排队逐个弹出，不会互相覆盖；Esc/Ctrl+C 一次拒绝全部排队请求并中止生成。
-- 同一轮连续的 `spawn_agent` 并行派发（并发上限 3），与读写调用互为屏障；子代理被取消报取消而非失败。
-- Windows 支持以 CI 矩阵（ubuntu / macos / windows × Node 20 / 22 / 24）跑通自检为准，没有做人工 TUI 手感验证。传统 conhost（非 Windows Terminal）下自动关闭鼠标捕获，滚轮不可用，用 PageUp/PageDown 滚动。
-
-## 许可证
-
-[MIT](LICENSE)
+- 早期 Node.js / TypeScript 版（`v0.2.0`）已归档至 [`legacy-ts/`](legacy-ts/README.md)。
+- Forge 主体采用 [MIT License](LICENSE)；底层运行时引擎 **Mirelth-Synth v8.0** 采用 Apache License 2.0，第三方归属与声明见 [NOTICE](NOTICE)。

@@ -1,6 +1,13 @@
-node_modules/
-dist/
+bin/
+/forge
+/forge.exe
+dist-release/
+go.work
+go.work.sum
 .forge/
 *.log
 forge-selftest.txt
+.slim/deepwork/
 .DS_Store
+legacy-ts/node_modules/
+legacy-ts/dist/

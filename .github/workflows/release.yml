@@ -1,0 +1,63 @@
+name: release-build
+
+# 手动触发发布包构建与多平台预检：不自动打 tag、不自动 publish、不需要 secrets。
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '发版版本号（例如 0.3.0，不带 v）'
+        required: true
+        default: '0.3.0'
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-cross-build:
+    name: Cross-build Go + Synth v8.0 binaries
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: '0'
+      VERSION: ${{ github.event.inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: true
+      - run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - name: Verify tests & native selftest
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+          go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /tmp/forge ./cmd/forge
+          /tmp/forge --version
+          /tmp/forge --selftest
+      - name: Cross-compile 6 static binaries
+        run: |
+          mkdir -p dist-release
+          for target in "linux/amd64" "linux/arm64" "darwin/amd64" "darwin/arm64" "windows/amd64" "windows/arm64"; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            STAGE="dist-release/forge-${VERSION}-${GOOS}-${GOARCH}"
+            mkdir -p "${STAGE}"
+            BIN="forge"
+            if [ "${GOOS}" = "windows" ]; then BIN="forge.exe"; fi
+            GOOS="${GOOS}" GOARCH="${GOARCH}" CGO_ENABLED=0 go build \
+              -trimpath \
+              -ldflags "-s -w -X main.version=${VERSION}" \
+              -o "${STAGE}/${BIN}" ./cmd/forge
+            cp README.md LICENSE NOTICE CHANGELOG.md "${STAGE}/"
+            if [ "${GOOS}" = "windows" ]; then
+              (cd dist-release && zip -rq "forge-${VERSION}-${GOOS}-${GOARCH}.zip" "forge-${VERSION}-${GOOS}-${GOARCH}")
+            else
+              tar -C dist-release -czf "dist-release/forge-${VERSION}-${GOOS}-${GOARCH}.tar.gz" "forge-${VERSION}-${GOOS}-${GOARCH}"
+            fi
+            rm -rf "${STAGE}"
+          done
+          (cd dist-release && sha256sum *.tar.gz *.zip > SHA256SUMS.txt)
+          cat dist-release/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: forge-${{ github.event.inputs.version }}-binaries
+          path: dist-release/*

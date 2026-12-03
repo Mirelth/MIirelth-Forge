@@ -1,0 +1,84 @@
+package tui
+
+import (
+	"strings"
+
+	fctx "github.com/Mirelth/Mirelth-Forge/internal/context"
+)
+
+type CompletionItem struct {
+	Insert string
+	Label  string
+	Detail string
+}
+
+var SlashCatalog = []CompletionItem{
+	{Insert: "/team", Label: "/team <目标|board|apply>", Detail: "启动多角色子代理团队或查看实时团队看板"},
+	{Insert: "/swarm", Label: "/swarm <目标|board>", Detail: "同 /team（启动多代理团队 / 查看消息板）"},
+	{Insert: "/agents", Label: "/agents", Detail: "列出内置与 .forge/agents/*.md 自定义子代理角色"},
+	{Insert: "/debate", Label: "/debate <议题>", Detail: "启动 Synth v8.0 多代理正反辩论架构方案"},
+	{Insert: "/setup", Label: "/setup", Detail: "打开环境引导向导（API Key / 地址 / 上下文长度 / 思考强度）"},
+	{Insert: "/thinking", Label: "/thinking <级别>", Detail: "切换思考强度（off / low / medium / high）"},
+	{Insert: "/context", Label: "/context <长度>", Detail: "设置上下文长度（32k / 64k / 128k / 200k / 1M）"},
+	{Insert: "/plan", Label: "/plan", Detail: "切换到 Plan（只读规划，拦截写操作）"},
+	{Insert: "/build", Label: "/build", Detail: "切换到 Build（可读写执行并自动建快照）"},
+	{Insert: "/tree", Label: "/tree", Detail: "查看非线性会话分支树"},
+	{Insert: "/fork", Label: "/fork <分支> [节点]", Detail: "从当前或指定节点分叉新分支"},
+	{Insert: "/checkout", Label: "/checkout <分支|节点>", Detail: "切换活跃对话分支或节点"},
+	{Insert: "/undo", Label: "/undo [编号]", Detail: "回滚工作区快照并同步回退对话树"},
+	{Insert: "/checkpoints", Label: "/checkpoints", Detail: "列出本会话全部快照检查点"},
+	{Insert: "/diff", Label: "/diff", Detail: "查看工作区未提交的彩色 Git Diff"},
+	{Insert: "/allow", Label: "/allow [规则] [--save]", Detail: "查看或新增工具授权规则"},
+	{Insert: "/deny", Label: "/deny <规则>", Detail: "撤销已有授权规则"},
+	{Insert: "/at", Label: "/at <关键词>", Detail: "模糊检索工作区文件路径"},
+	{Insert: "/image", Label: "/image <图片路径>", Detail: "挂载 png/jpg/webp/gif 到下条消息"},
+	{Insert: "/mcp", Label: "/mcp", Detail: "查看 MCP 服务器与 tools/resources/prompts"},
+	{Insert: "/mcp-trust", Label: "/mcp-trust", Detail: "信任项目 .forge/mcp.json 并重连"},
+	{Insert: "/hooks", Label: "/hooks", Detail: "查看 PreToolUse / PostToolUse 工具钩子"},
+	{Insert: "/hooks-trust", Label: "/hooks-trust", Detail: "按 SHA-256 信任项目 .forge/hooks.json"},
+	{Insert: "/skills", Label: "/skills", Detail: "查看已发现的 Agent Skills（use_skill）"},
+	{Insert: "/lsp", Label: "/lsp", Detail: "查看常驻多语言 LSP 支持矩阵"},
+	{Insert: "/wasm", Label: "/wasm", Detail: "查看 Ed25519 签名 WASM 沙箱插件"},
+	{Insert: "/model", Label: "/model [名称]", Detail: "查看或切换模型名"},
+	{Insert: "/provider", Label: "/provider <名称>", Detail: "切换 Synth LLM 服务商"},
+	{Insert: "/clear", Label: "/clear", Detail: "清空屏幕对话视图（保留会话树）"},
+	{Insert: "/help", Label: "/help", Detail: "显示全部斜杠命令与快捷键"},
+	{Insert: "/quit", Label: "/quit", Detail: "退出 Forge"},
+}
+
+// ComputeCompletions computes `/` slash or `@path` candidates for the current cursor.
+func ComputeCompletions(cwd string, ed *InputEditor) (kind string, items []CompletionItem) {
+	if ed == nil {
+		return "", nil
+	}
+	if prefix, ok := ed.ActiveSlashPrefix(); ok {
+		low := strings.ToLower(prefix)
+		for _, item := range SlashCatalog {
+			if strings.HasPrefix(strings.ToLower(item.Insert), low) {
+				items = append(items, item)
+			}
+		}
+		if len(items) > 8 {
+			items = items[:8]
+		}
+		return "slash", items
+	}
+	if query, _, _, ok := ed.ActiveAtToken(); ok && cwd != "" {
+		hits := fctx.Complete(cwd, query, 8)
+		for _, h := range hits {
+			tag := "[file]"
+			if strings.HasSuffix(h, "/") {
+				tag = "[dir]"
+			} else if fctx.IsImageExt(h) {
+				tag = "[img]"
+			}
+			items = append(items, CompletionItem{
+				Insert: h,
+				Label:  "@" + h,
+				Detail: tag,
+			})
+		}
+		return "at", items
+	}
+	return "", nil
+}

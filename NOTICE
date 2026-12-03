@@ -1,0 +1,21 @@
+Mirelth Forge
+Copyright (c) Mirelth Contributors
+
+This project is licensed under the MIT License (see LICENSE).
+
+===========================================================================
+Powered by Mirelth-Synth v8.0
+===========================================================================
+
+This product embeds and builds upon Mirelth-Synth v8.0
+(https://github.com/Mirelth/Mirelth-Synth), licensed under the
+Apache License, Version 2.0 (the "Apache License"):
+
+  You may obtain a copy of the Apache License at:
+  http://www.apache.org/licenses/LICENSE-2.0
+
+Key upstream open-source Go components transitively included in zero-CGO
+binary distributions:
+- github.com/tetratelabs/wazero (Apache-2.0) — WebAssembly sandbox runtime
+- modernc.org/sqlite (BSD-3-Clause) — Pure-Go embedded SQLite persistence
+- golang.org/x/term, golang.org/x/sys, golang.org/x/net, golang.org/x/text (BSD-3-Clause)

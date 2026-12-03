@@ -1,0 +1,148 @@
+package team
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+)
+
+func TestRolesAndCustomAgentMarkdown(t *testing.T) {
+	root := t.TempDir()
+	cwd := filepath.Join(root, "repo")
+	home := filepath.Join(root, "home")
+	_ = os.MkdirAll(filepath.Join(home, "agents"), 0o755)
+	_ = os.MkdirAll(filepath.Join(cwd, ".forge", "agents"), 0o755)
+
+	globalMD := "---\nname: security-auditor\ndescription: 全局安全审计\nreadonly: true\nmodel: gpt-4o-mini\nthinking: high\n---\n检查安全边界。\n"
+	_ = os.WriteFile(filepath.Join(home, "agents", "sec.md"), []byte(globalMD), 0o644)
+
+	projectMD := "---\nname: security-auditor\ndescription: 项目级安全专家\nreadonly: false\nworktree: true\nmodel: deepseek-reasoner\nthinking: high\nmax_turns: 18\n---\n优先审查项目鉴权逻辑。\n"
+	_ = os.WriteFile(filepath.Join(cwd, ".forge", "agents", "sec.md"), []byte(projectMD), 0o644)
+
+	roles := LoadRoles(cwd, home)
+	for _, builtin := range []string{"explorer", "architect", "coder", "reviewer", "tester"} {
+		if _, ok := roles[builtin]; !ok {
+			t.Fatalf("missing builtin role %s", builtin)
+		}
+	}
+	sec, ok := roles["security-auditor"]
+	if !ok {
+		t.Fatalf("custom role security-auditor not loaded")
+	}
+	if sec.Source != "project" || sec.Model != "deepseek-reasoner" || sec.ReadOnly || !sec.Worktree || sec.MaxTurns != 18 || sec.Thinking != config.ThinkingHigh {
+		t.Fatalf("project override mismatch: %+v", sec)
+	}
+
+	listed := ListRoles(cwd, home)
+	if len(listed) < 6 || listed[0].Name != "explorer" {
+		t.Fatalf("unexpected ListRoles order: %+v", listed)
+	}
+}
+
+func TestWorktreeIsolationCaptureAndApply(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	home := filepath.Join(root, "home")
+	_ = os.MkdirAll(repo, 0o755)
+	_ = os.MkdirAll(home, 0o755)
+
+	runGit := func(dir string, args ...string) {
+		t.Helper()
+		c := exec.Command("git", args...)
+		c.Dir = dir
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit(repo, "init")
+	runGit(repo, "config", "user.email", "test@forge.local")
+	runGit(repo, "config", "user.name", "Forge Test")
+	_ = os.WriteFile(filepath.Join(repo, "hello.txt"), []byte("hello\n"), 0o644)
+	runGit(repo, "add", ".")
+	runGit(repo, "commit", "-m", "init")
+
+	wt, err := CreateWorktree(repo, home, "coder-1")
+	if err != nil || wt == nil {
+		t.Fatalf("CreateWorktree failed: wt=%v err=%v", wt, err)
+	}
+	defer wt.Cleanup()
+
+	// Modify tracked file and add a new untracked file inside isolated worktree
+	_ = os.WriteFile(filepath.Join(wt.Path, "hello.txt"), []byte("hello worktree\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wt.Path, "added.txt"), []byte("brand new\n"), 0o644)
+
+	// Main repo must remain completely untouched
+	mainRaw, _ := os.ReadFile(filepath.Join(repo, "hello.txt"))
+	if string(mainRaw) != "hello\n" {
+		t.Fatalf("main repo was mutated before apply: %q", string(mainRaw))
+	}
+
+	files, patch := wt.CaptureChanges()
+	if len(files) != 2 || patch == "" {
+		t.Fatalf("expected 2 changed files and non-empty patch, got files=%v patch=%q", files, patch)
+	}
+	wt.Cleanup()
+
+	// Apply captured patch cleanly back to main workspace
+	if err := ApplyPatchToMain(repo, patch); err != nil {
+		t.Fatalf("ApplyPatchToMain failed: %v", err)
+	}
+	afterMain, _ := os.ReadFile(filepath.Join(repo, "hello.txt"))
+	afterAdded, err := os.ReadFile(filepath.Join(repo, "added.txt"))
+	if strings.TrimSpace(string(afterMain)) != "hello worktree" || err != nil || strings.TrimSpace(string(afterAdded)) != "brand new" {
+		t.Fatalf("unexpected files after apply: main=%q added=%q err=%v", string(afterMain), string(afterAdded), err)
+	}
+}
+
+func TestCoordinatorTeamAndDebateWithDemoProvider(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg := config.Load(config.Overrides{Provider: "demo", Cwd: tmp, DataDir: tmp, Mode: config.ModePlan, Yes: true})
+	board := NewBoard()
+	var updates atomic.Int32
+	board.SetOnUpdate(func(BoardSnapshot) {
+		updates.Add(1)
+	})
+
+	coord := &Coordinator{
+		Cfg:      cfg,
+		Provider: synth.NewDemoProvider(),
+		Board:    board,
+	}
+
+	// 1. Multi-role RunTeam (plan -> explorer + architect -> automatic reviewer -> final report)
+	report, err := coord.RunTeam(ctx, "评估缓存架构设计")
+	if err != nil {
+		t.Fatalf("RunTeam failed: %v", err)
+	}
+	if !strings.Contains(report, "explorer-1") || !strings.Contains(report, "architect-1") || !strings.Contains(report, "reviewer-final") {
+		t.Fatalf("expected explorer + architect + reviewer-final in report:\n%s", report)
+	}
+	snap := board.Snapshot()
+	if snap.Status != StatusCompleted || len(snap.Workers) != 3 || len(snap.Messages) == 0 || updates.Load() == 0 {
+		t.Fatalf("unexpected board snapshot: %+v updates=%d", snap, updates.Load())
+	}
+	rendered := RenderBoard(snap)
+	if !strings.Contains(rendered, "子代理团队") || !strings.Contains(rendered, "reviewer-final") {
+		t.Fatalf("unexpected rendered board:\n%s", rendered)
+	}
+
+	// 2. Native Synth Debate
+	debateOut, err := coord.RunDebate(ctx, "是否采用 SQLite 还是内存索引")
+	if err != nil {
+		t.Fatalf("RunDebate failed: %v", err)
+	}
+	if !strings.Contains(debateOut, "Synth Debate") || !strings.Contains(debateOut, "architect-pro") || !strings.Contains(debateOut, "skeptic-reviewer") {
+		t.Fatalf("unexpected debate report:\n%s", debateOut)
+	}
+}

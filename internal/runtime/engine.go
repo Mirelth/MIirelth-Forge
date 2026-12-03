@@ -1,0 +1,781 @@
+package runtime
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/Mirelth/Mirelth-Forge/internal/config"
+	fctx "github.com/Mirelth/Mirelth-Forge/internal/context"
+	"github.com/Mirelth/Mirelth-Forge/internal/lsp"
+	"github.com/Mirelth/Mirelth-Forge/internal/mcpext"
+	"github.com/Mirelth/Mirelth-Forge/internal/security"
+	"github.com/Mirelth/Mirelth-Forge/internal/session"
+	"github.com/Mirelth/Mirelth-Forge/internal/snapshot"
+	"github.com/Mirelth/Mirelth-Forge/internal/team"
+	"github.com/Mirelth/Mirelth-Forge/internal/textutil"
+	"github.com/Mirelth/Mirelth-Forge/internal/tools"
+	synth "github.com/Mirelth/Mirelth-Synth/v8/synth/pkg"
+)
+
+const basePrompt = `You are Forge (Go + Synth v8.0 single-binary edition), an AI coding agent operating directly inside the user's codebase.
+
+Principles:
+- Be concise and concrete. Match the user's language (if the user writes in Chinese, answer in Chinese).
+- Inspect before editing: use list_dir, glob, grep, read_file, or repo_map before changing code.
+- Make minimal, surgical changes. Prefer edit_file for targeted edits, apply_patch for multi-hunk/multi-file edits, write_file for new files.
+- After editing code, run diagnostics on changed files for fast LSP feedback, then run tests/build when appropriate.
+- Never fabricate file contents or command output.
+- All file tools are strictly sandboxed to the working directory.
+- When in Plan Mode, only read/analyze and present a concrete plan; never claim to modify files.
+- Mutating operations in Build Mode automatically create snapshots that can be rolled back with /undo.`
+
+type Engine struct {
+	Cfg        config.Config
+	Provider   synth.Provider
+	Multimodal synth.MultimodalProvider
+	Policy     *security.Policy
+	Snapshots  *snapshot.Store
+	Tree       *session.Tree
+	MCP        *mcpext.Manager
+	WASM       *security.WASMHost
+	Guard      *tools.Guard
+	Registry   *synth.ToolRegistry
+	Memory      synth.Memory
+	Agent       *synth.CapabilityAgent
+	Locks       *synth.FileLockManager
+	TeamBoard   *team.Board
+	agentBranch string
+}
+
+type EngineOptions struct {
+	Confirm           tools.ConfirmFunc
+	AllowUnconfigured bool
+}
+
+// unconfiguredProvider lets interactive TUI boot cleanly into the onboarding
+// setup wizard when no API key is configured yet, instead of exiting immediately.
+type unconfiguredProvider struct {
+	provider string
+	model    string
+	reason   string
+}
+
+func (u *unconfiguredProvider) err() error {
+	return fmt.Errorf("尚未配置 %s 的 API Key（%s）。请输入 /setup 或按 Ctrl+G 打开配置向导", u.provider, u.reason)
+}
+
+func (u *unconfiguredProvider) Complete(_ context.Context, _ *synth.CompletionRequest) (*synth.CompletionResponse, error) {
+	return nil, u.err()
+}
+
+func (u *unconfiguredProvider) Stream(_ context.Context, _ *synth.CompletionRequest) (<-chan synth.Chunk, error) {
+	return nil, u.err()
+}
+
+func (u *unconfiguredProvider) CallTools(_ context.Context, _ *synth.ToolCallRequest) (*synth.ToolCallResponse, error) {
+	return nil, u.err()
+}
+
+func (u *unconfiguredProvider) Info() synth.ModelInfo {
+	return synth.ModelInfo{Name: u.model, Provider: u.provider}
+}
+
+func loadProjectInstructions(cwd string) string {
+	candidates := []string{"AGENTS.md", "FORGE.md", "CLAUDE.md", filepath.Join(".forge", "AGENTS.md")}
+	var parts []string
+	for _, rel := range candidates {
+		raw, err := os.ReadFile(filepath.Join(cwd, rel))
+		if err != nil {
+			continue
+		}
+		txt := strings.TrimSpace(string(raw))
+		if txt == "" {
+			continue
+		}
+		if trunc, ok := textutil.TruncateBytes(txt, 16000); ok {
+			txt = trunc
+		}
+		parts = append(parts, fmt.Sprintf("<project-instructions source=%q>\n%s\n</project-instructions>", rel, txt))
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func thinkingGuidance(level config.ThinkingEffort) string {
+	switch level {
+	case config.ThinkingOff:
+		return "Thinking effort: OFF — keep reasoning minimal and answer directly."
+	case config.ThinkingLow:
+		return "Thinking effort: LOW — stay concise and avoid lengthy deliberation."
+	case config.ThinkingHigh:
+		return "Thinking effort: HIGH — reason deeply step-by-step, verify edge cases, failure modes, and invariants thoroughly before acting."
+	default:
+		return "Thinking effort: MEDIUM — balance thorough technical reasoning with concise execution."
+	}
+}
+
+func historyBudgetForContext(ctxLen int) (maxNodes int, maxRunesPerNode int) {
+	switch {
+	case ctxLen >= 200000:
+		return 24, 2400
+	case ctxLen >= 128000:
+		return 16, 1600
+	case ctxLen >= 64000:
+		return 12, 1200
+	default:
+		return 8, 800
+	}
+}
+
+func BuildSystemPrompt(cfg config.Config) string {
+	modeNote := "Mode: BUILD (read & write tools enabled; mutating calls create snapshots)"
+	if cfg.Mode == config.ModePlan {
+		modeNote = "Mode: PLAN (READ-ONLY; all mutating tools and non-readonly bash commands are blocked)"
+	}
+	envBlock := strings.Join([]string{
+		fmt.Sprintf("Working directory: %s", cfg.Cwd),
+		fmt.Sprintf("Platform: %s/%s", runtime.GOOS, runtime.GOARCH),
+		modeNote,
+		fmt.Sprintf("Context window budget: %s tokens", config.FormatContextLength(cfg.ContextLength)),
+		thinkingGuidance(cfg.ThinkingEffort),
+		fmt.Sprintf("Date: %s", time.Now().Format("2006-01-02")),
+	}, "\n")
+	parts := []string{basePrompt, "<environment>\n" + envBlock + "\n</environment>"}
+	if skillIdx := tools.SkillIndexText(tools.LoadSkills(cfg.Cwd, cfg.DataDir)); skillIdx != "" {
+		parts = append(parts, skillIdx)
+	}
+	if proj := loadProjectInstructions(cfg.Cwd); proj != "" {
+		parts = append(parts, proj)
+	}
+	if cfg.SystemPromptExtra != "" {
+		parts = append(parts, "<user-instructions>\n"+cfg.SystemPromptExtra+"\n</user-instructions>")
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func NewEngine(ctx context.Context, cfg config.Config, opts EngineOptions) (*Engine, error) {
+	provider, err := config.BuildProvider(cfg)
+	if err != nil {
+		if !opts.AllowUnconfigured {
+			return nil, err
+		}
+		provider = &unconfiguredProvider{
+			provider: cfg.Provider,
+			model:    cfg.Model,
+			reason:   err.Error(),
+		}
+	}
+	tree := session.NewTree(cfg.Cwd)
+	pol := security.NewPolicy(cfg.Approval)
+	pol.LoadPersistent(cfg)
+	snaps := snapshot.NewStore(cfg.Cwd, cfg.DataDir, tree.ID)
+	locks := synth.NewFileLockManager()
+
+	mcpMgr := mcpext.NewManager(ctx, cfg)
+	wasmHost := security.NewWASMHost()
+	wasmDir := filepath.Join(cfg.Cwd, ".forge", "wasm")
+	_, _ = wasmHost.LoadFromDir(ctx, wasmDir)
+
+	var mem synth.Memory
+	if cfg.MemoryPath != "" {
+		_ = os.MkdirAll(filepath.Dir(cfg.MemoryPath), 0o700)
+		if sqliteMem, merr := synth.NewSQLiteStore(cfg.MemoryPath); merr == nil {
+			mem = sqliteMem
+		}
+	}
+	if mem == nil {
+		mem, _ = synth.WithInMemory()
+	}
+
+	mmProvider, _ := config.BuildMultimodalProvider(cfg)
+
+	eng := &Engine{
+		Cfg:        cfg,
+		Provider:   provider,
+		Multimodal: mmProvider,
+		Policy:     pol,
+		Snapshots:  snaps,
+		Tree:       tree,
+		MCP:        mcpMgr,
+		WASM:       wasmHost,
+		Locks:      locks,
+		Memory:     mem,
+		TeamBoard:  team.NewBoard(),
+	}
+	eng.Guard = &tools.Guard{
+		Cfg:              &eng.Cfg,
+		Policy:           pol,
+		Snapshots:        snaps,
+		Locks:            locks,
+		Confirm:          opts.Confirm,
+		SubagentRunner:   eng.SpawnSubagents,
+		SubagentDispatch: eng.DispatchSubagents,
+		AnalyzeImage:     eng.AnalyzeImage,
+		TeamBoard:        eng.TeamBoard,
+	}
+	if err := eng.RebuildAgent(); err != nil {
+		eng.Close()
+		return nil, err
+	}
+	return eng, nil
+}
+
+// MemorySessionID scopes Synth's persistent Memory to the active session branch
+// so /fork, /checkout, and /undo never bleed context across divergent branches.
+func (e *Engine) MemorySessionID() string {
+	branch := "main"
+	if e.Tree != nil && e.Tree.CurrentBranch != "" {
+		branch = e.Tree.CurrentBranch
+	}
+	if e.Tree == nil {
+		return branch
+	}
+	return e.Tree.ID + ":" + branch
+}
+
+func (e *Engine) RebuildAgent() error {
+	reg, err := tools.RegisterAll(&e.Cfg, e.Guard, e.MCP, e.WASM.Tools)
+	if err != nil {
+		return err
+	}
+	e.Registry = reg
+
+	hooks := synth.NewHookManager()
+	agent, err := synth.NewAgent(
+		"forge",
+		BuildSystemPrompt(e.Cfg),
+		e.Provider,
+		synth.WithToolkit(reg),
+		synth.WithMaxTurns(e.Cfg.MaxTurns),
+		synth.WithTemperature(e.Cfg.Temperature),
+		synth.WithMemory(e.Memory),
+		synth.WithSessionID(e.MemorySessionID()),
+		synth.WithContextWindow(synth.NewTokenBudgetStrategy(4)),
+		synth.WithHooks(hooks),
+	)
+	if err != nil {
+		return err
+	}
+	e.Agent = agent
+	if e.Tree != nil {
+		e.agentBranch = e.Tree.CurrentBranch
+	}
+	return nil
+}
+
+func (e *Engine) ReloadMCP(ctx context.Context) {
+	if e.MCP != nil {
+		e.MCP.Close()
+	}
+	e.MCP = mcpext.NewManager(ctx, e.Cfg)
+	_ = e.RebuildAgent()
+}
+
+// ApplyConfig updates provider, endpoint, credentials, model, context length,
+// and thinking effort in place, rebuilding the active Synth provider & agent.
+func (e *Engine) ApplyConfig(next config.Config, saveConfig, saveCredential bool) error {
+	next.Provider = strings.ToLower(strings.TrimSpace(next.Provider))
+	if next.Provider == "" {
+		next.Provider = "openai"
+	}
+	if next.ContextLength <= 0 {
+		next.ContextLength = 128000
+	}
+	if _, ok := config.ParseThinkingEffort(string(next.ThinkingEffort)); !ok {
+		next.ThinkingEffort = config.ThinkingMedium
+	}
+	if next.Cwd == "" {
+		next.Cwd = e.Cfg.Cwd
+	}
+	if next.DataDir == "" {
+		next.DataDir = e.Cfg.DataDir
+	}
+	if next.MemoryPath == "" {
+		next.MemoryPath = e.Cfg.MemoryPath
+	}
+	p, err := config.BuildProvider(next)
+	if err != nil {
+		return err
+	}
+	mm, _ := config.BuildMultimodalProvider(next)
+	e.Cfg = next
+	e.Provider = p
+	e.Multimodal = mm
+	if err := e.RebuildAgent(); err != nil {
+		return err
+	}
+	if saveConfig {
+		if err := config.SaveNonSensitive(e.Cfg); err != nil {
+			return err
+		}
+	}
+	if saveCredential && strings.TrimSpace(e.Cfg.APIKey) != "" && e.Cfg.Provider != "demo" && e.Cfg.Provider != "mock" {
+		if err := config.SaveCredential(e.Cfg.DataDir, e.Cfg.Provider, e.Cfg.APIKey); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SetProviderAndModel switches the active provider and/or model and refreshes
+// both the text and multimodal Synth providers along with the agent.
+func (e *Engine) SetProviderAndModel(provider, model string) error {
+	next := e.Cfg
+	if provider != "" {
+		next.Provider = strings.ToLower(provider)
+		if pr, ok := config.Presets[next.Provider]; ok {
+			next.BaseURL = pr.BaseURL
+			if model == "" {
+				next.Model = pr.Model
+			}
+		}
+		if key := config.LoadCredential(next.DataDir, next.Provider); key != "" {
+			next.APIKey = key
+		}
+	}
+	if model != "" {
+		next.Model = model
+	}
+	return e.ApplyConfig(next, false, false)
+}
+
+func (e *Engine) Close() {
+	if e.MCP != nil {
+		e.MCP.Close()
+	}
+	if e.WASM != nil {
+		_ = e.WASM.Close()
+	}
+	if e.Memory != nil {
+		_ = e.Memory.Close()
+	}
+	lsp.DisposeAll()
+}
+
+type TurnOutput struct {
+	Answer     string
+	Reasoning  string
+	SnapshotID int
+	ToolCalls  int
+	Warnings   []string
+	Refs       []fctx.ResolvedRef
+}
+
+// RunTurn executes a single user turn through Synth's EventsSeq iterator while
+// expanding @refs/multimodal images and recording results in the nonlinear session Tree.
+func (e *Engine) RunTurn(
+	ctx context.Context,
+	userInput string,
+	imagePaths []string,
+	onToken func(string),
+	onThought func(string),
+	onTool func(name, detail string),
+) (*TurnOutput, error) {
+	e.Guard.ResetLastSnapshot()
+	if e.Tree != nil && e.agentBranch != e.Tree.CurrentBranch {
+		if err := e.RebuildAgent(); err != nil {
+			return nil, err
+		}
+	}
+
+	// Prepend active branch history so /fork and /undo are respected by the model
+	active := e.Tree.ActivePath()
+	msg, refs, warnings, err := fctx.BuildUserMessage(e.Cfg.Cwd, userInput, imagePaths)
+	if err != nil {
+		return nil, err
+	}
+	if msg.HasMultimodal() && e.Multimodal != nil {
+		// If the turn also references code files/directories, bridge vision into
+		// the full tool-capable Agent loop instead of bypassing coding tools.
+		hasCodeRef := false
+		for _, r := range refs {
+			if r.Kind == "file" || r.Kind == "dir" {
+				hasCodeRef = true
+				break
+			}
+		}
+		if !hasCodeRef {
+			return e.runMultimodalTurn(ctx, msg, userInput, imagePaths, active, refs, warnings, onToken)
+		}
+		if visionObs, verr := e.describeMultimodalParts(ctx, msg, userInput); verr == nil && strings.TrimSpace(visionObs) != "" {
+			if onThought != nil {
+				onThought("[视觉分析]\n" + visionObs + "\n")
+			}
+			msg.Content = "<attached-image-analysis>\n" + visionObs + "\n</attached-image-analysis>\n\n" + msg.Content
+			msg.ContentParts = nil
+		}
+	}
+	if len(active) > 0 {
+		maxNodes, maxRunes := historyBudgetForContext(e.Cfg.ContextLength)
+		var hist strings.Builder
+		hist.WriteString("<conversation-history branch=\"" + e.Tree.CurrentBranch + "\">\n")
+		start := 0
+		if len(active) > maxNodes {
+			start = len(active) - maxNodes
+		}
+		for _, n := range active[start:] {
+			content := n.Content
+			if trunc, ok := textutil.TruncateRunes(content, maxRunes); ok {
+				content = trunc + "…"
+			}
+			hist.WriteString(fmt.Sprintf("[%s] %s\n", n.Role, content))
+		}
+		hist.WriteString("</conversation-history>\n\n")
+		msg.Content = hist.String() + msg.Content
+		if len(msg.ContentParts) > 0 && msg.ContentParts[0].Type == string(synth.ContentTypeText) {
+			msg.ContentParts[0].Text = msg.Content
+		}
+	}
+
+	e.Tree.Append("user", userInput, "", 0, imagePaths...)
+
+	var answerBuf strings.Builder
+	var thoughtBuf strings.Builder
+	toolCalls := 0
+	var streamErr error
+
+	for ev, evErr := range e.Agent.EventsSeq(ctx, msg) {
+		if evErr != nil {
+			streamErr = evErr
+			break
+		}
+		switch ev.Type {
+		case synth.StreamEventThought:
+			if ev.Content != "" {
+				thoughtBuf.WriteString(ev.Content)
+				if onThought != nil {
+					onThought(ev.Content)
+				}
+			}
+		case synth.StreamEventToken:
+			if ev.Content != "" {
+				answerBuf.WriteString(ev.Content)
+				if onToken != nil {
+					onToken(ev.Content)
+				}
+			}
+		case synth.StreamEventToolCall:
+			toolCalls++
+			if onTool != nil {
+				onTool("call", ev.Content)
+			}
+		case synth.StreamEventToolResult:
+			if onTool != nil {
+				onTool("result", ev.Content)
+			}
+		case synth.StreamEventComplete:
+			if answerBuf.Len() == 0 && ev.Content != "" {
+				answerBuf.WriteString(ev.Content)
+				if onToken != nil {
+					onToken(ev.Content)
+				}
+			}
+		case synth.StreamEventError:
+			streamErr = fmt.Errorf("%s", ev.Content)
+		}
+	}
+
+	snapID := e.Guard.LastSnapshotID()
+	if streamErr != nil {
+		_ = e.Tree.Save(e.Cfg.DataDir)
+		return &TurnOutput{
+			Answer:     answerBuf.String(),
+			Reasoning:  thoughtBuf.String(),
+			SnapshotID: snapID,
+			ToolCalls:  toolCalls,
+			Warnings:   warnings,
+			Refs:       refs,
+		}, streamErr
+	}
+
+	ans := strings.TrimSpace(answerBuf.String())
+	e.Tree.Append("assistant", ans, thoughtBuf.String(), snapID)
+	_ = e.Tree.Save(e.Cfg.DataDir)
+
+	return &TurnOutput{
+		Answer:     ans,
+		Reasoning:  thoughtBuf.String(),
+		SnapshotID: snapID,
+		ToolCalls:  toolCalls,
+		Warnings:   warnings,
+		Refs:       refs,
+	}, nil
+}
+
+func (e *Engine) runMultimodalTurn(
+	ctx context.Context,
+	msg synth.Message,
+	userInput string,
+	imagePaths []string,
+	active []*session.Node,
+	refs []fctx.ResolvedRef,
+	warnings []string,
+	onToken func(string),
+) (*TurnOutput, error) {
+	msgs := make([]*synth.ChatMessageExt, 0, 2+len(active))
+	msgs = append(msgs, &synth.ChatMessageExt{
+		Role:     "system",
+		Contents: []*synth.MultimodalContent{synth.NewTextContent(BuildSystemPrompt(e.Cfg))},
+	})
+	maxNodes, maxRunes := historyBudgetForContext(e.Cfg.ContextLength)
+	start := 0
+	if len(active) > maxNodes {
+		start = len(active) - maxNodes
+	}
+	for _, n := range active[start:] {
+		content := n.Content
+		if trunc, ok := textutil.TruncateRunes(content, maxRunes); ok {
+			content = trunc + "…"
+		}
+		msgs = append(msgs, &synth.ChatMessageExt{
+			Role:     n.Role,
+			Contents: []*synth.MultimodalContent{synth.NewTextContent(content)},
+		})
+	}
+
+	contents := make([]*synth.MultimodalContent, 0, len(msg.ContentParts))
+	for _, p := range msg.ContentParts {
+		switch p.Type {
+		case string(synth.ContentTypeText):
+			contents = append(contents, synth.NewTextContent(p.Text))
+		case string(synth.ContentTypeImageB64):
+			contents = append(contents, synth.NewImageB64Content(p.Data, p.MIME, p.Detail))
+		}
+	}
+	if len(contents) == 0 {
+		contents = append(contents, synth.NewTextContent(msg.Content))
+	}
+	msgs = append(msgs, synth.NewUserMultimodalMessage(contents...))
+
+	temp := e.Cfg.Temperature
+	req := &synth.CompletionRequestExt{
+		Messages:    msgs,
+		Model:       e.Cfg.Model,
+		Temperature: &temp,
+		MaxTokens:   e.Cfg.MaxTokens,
+		Stream:      true,
+	}
+
+	e.Tree.Append("user", userInput, "", 0, imagePaths...)
+
+	ch, err := e.Multimodal.StreamMultimodal(ctx, req)
+	if err != nil {
+		_ = e.Tree.Save(e.Cfg.DataDir)
+		return &TurnOutput{Warnings: warnings, Refs: refs}, err
+	}
+
+	var answerBuf strings.Builder
+	var streamErr error
+	for chunk := range ch {
+		if chunk.Error != "" {
+			streamErr = fmt.Errorf("%s", chunk.Error)
+			break
+		}
+		if chunk.Content != "" {
+			answerBuf.WriteString(chunk.Content)
+			if onToken != nil {
+				onToken(chunk.Content)
+			}
+		}
+	}
+
+	if streamErr != nil {
+		_ = e.Tree.Save(e.Cfg.DataDir)
+		return &TurnOutput{
+			Answer:   answerBuf.String(),
+			Warnings: warnings,
+			Refs:     refs,
+		}, streamErr
+	}
+
+	ans := strings.TrimSpace(answerBuf.String())
+	e.Tree.Append("assistant", ans, "", 0)
+	_ = e.Tree.Save(e.Cfg.DataDir)
+
+	return &TurnOutput{
+		Answer:   ans,
+		Warnings: warnings,
+		Refs:     refs,
+	}, nil
+}
+
+// AnalyzeImage inspects a single workspace image via the active Synth MultimodalProvider
+// so the tool-calling Agent can examine screenshots mid-turn.
+func (e *Engine) AnalyzeImage(ctx context.Context, imgPath, question string) (string, error) {
+	if e.Multimodal == nil {
+		return "", fmt.Errorf("当前服务商（%s）未启用多模态视觉模型", e.Cfg.Provider)
+	}
+	part, _, err := fctx.LoadImagePart(e.Cfg.Cwd, imgPath, true)
+	if err != nil {
+		return "", err
+	}
+	q := strings.TrimSpace(question)
+	if q == "" {
+		q = "详细描述这张图片中的界面结构、文字内容、报错信息以及与软件工程/布局相关的关键技术细节。"
+	}
+	msg := synth.Message{
+		Role:    "user",
+		Content: q,
+		ContentParts: []synth.ContentPart{
+			{Type: string(synth.ContentTypeText), Text: q},
+			part,
+		},
+	}
+	return e.describeMultimodalParts(ctx, msg, q)
+}
+
+func (e *Engine) describeMultimodalParts(ctx context.Context, msg synth.Message, userQuestion string) (string, error) {
+	if e.Multimodal == nil {
+		return "", fmt.Errorf("multimodal provider unavailable")
+	}
+	contents := make([]*synth.MultimodalContent, 0, len(msg.ContentParts)+1)
+	contents = append(contents, synth.NewTextContent("请精准提取附加图片中的所有文字、报错堆栈、UI 布局与视觉细节，供后续代码工具定位修改使用。用户问题："+userQuestion))
+	for _, p := range msg.ContentParts {
+		if p.Type == string(synth.ContentTypeImageB64) {
+			contents = append(contents, synth.NewImageB64Content(p.Data, p.MIME, p.Detail))
+		}
+	}
+	temp := e.Cfg.Temperature
+	req := &synth.CompletionRequestExt{
+		Messages: []*synth.ChatMessageExt{
+			synth.NewUserMultimodalMessage(contents...),
+		},
+		Model:       e.Cfg.Model,
+		Temperature: &temp,
+		MaxTokens:   e.Cfg.MaxTokens,
+		Stream:      true,
+	}
+	ch, err := e.Multimodal.StreamMultimodal(ctx, req)
+	if err != nil {
+		return "", err
+	}
+	var sb strings.Builder
+	for chunk := range ch {
+		if chunk.Error != "" {
+			return sb.String(), fmt.Errorf("%s", chunk.Error)
+		}
+		sb.WriteString(chunk.Content)
+	}
+	return strings.TrimSpace(sb.String()), nil
+}
+
+// TeamCoordinator returns a live multi-role team coordinator bound to this engine.
+func (e *Engine) TeamCoordinator() *team.Coordinator {
+	return &team.Coordinator{
+		Cfg:           e.Cfg,
+		Provider:      e.Provider,
+		Board:         e.TeamBoard,
+		BaseSysPrompt: BuildSystemPrompt(e.Cfg),
+		BuildTools: func(targetCwd string, readOnly bool) []synth.Tool {
+			return tools.ScopedSubagentTools(&e.Cfg, e.Guard, targetCwd, readOnly)
+		},
+	}
+}
+
+// DispatchSubagents dispatches specialized role-based subagents with live Board tracking.
+func (e *Engine) DispatchSubagents(ctx context.Context, tasks []team.SubagentTask) ([]team.SubagentResult, error) {
+	return e.TeamCoordinator().DispatchSubagents(ctx, "", tasks, false)
+}
+
+// RunTeam launches a full multi-role agent team (plan -> parallel workers -> reviewer -> report).
+func (e *Engine) RunTeam(ctx context.Context, goal string) (string, error) {
+	e.Tree.Append("user", "/team "+goal, "", 0)
+	report, err := e.TeamCoordinator().RunTeam(ctx, goal)
+	if err != nil {
+		_ = e.Tree.Save(e.Cfg.DataDir)
+		return "", err
+	}
+	e.Tree.Append("assistant", report, "", 0)
+	_ = e.Tree.Save(e.Cfg.DataDir)
+	return report, nil
+}
+
+// RunDebate launches a Synth v8.0 multi-agent architecture debate on topic.
+func (e *Engine) RunDebate(ctx context.Context, topic string) (string, error) {
+	e.Tree.Append("user", "/debate "+topic, "", 0)
+	report, err := e.TeamCoordinator().RunDebate(ctx, topic)
+	if err != nil {
+		_ = e.Tree.Save(e.Cfg.DataDir)
+		return "", err
+	}
+	e.Tree.Append("assistant", report, "", 0)
+	_ = e.Tree.Save(e.Cfg.DataDir)
+	return report, nil
+}
+
+// ApplyTeamWorkerPatch creates a safety snapshot and applies the captured diff
+// from an isolated coder/tester worktree back into the main working directory.
+func (e *Engine) ApplyTeamWorkerPatch(workerQuery string) (string, int, error) {
+	if e.Cfg.Mode == config.ModePlan {
+		return "", 0, fmt.Errorf("当前处于 Plan 只读模式，请先执行 /build 再合回子代理改动")
+	}
+	w, ok := e.TeamBoard.WorkerByNameOrID(workerQuery)
+	if !ok {
+		return "", 0, fmt.Errorf("未在团队看板中找到成员：%s", workerQuery)
+	}
+	if w.PatchApplied {
+		return fmt.Sprintf("成员 %s 的改动已合回主工作区，无需重复应用。", w.Name), 0, nil
+	}
+	if strings.TrimSpace(w.PatchText) == "" {
+		return "", 0, fmt.Errorf("成员 %s 没有可合并的隔离 Worktree 改动", w.Name)
+	}
+	snapID := 0
+	if e.Snapshots != nil {
+		if snap, err := e.Snapshots.Create("team apply " + w.Name); err == nil && snap != nil {
+			snapID = snap.ID
+		}
+	}
+	if err := team.ApplyPatchToMain(e.Cfg.Cwd, w.PatchText); err != nil {
+		return "", snapID, err
+	}
+	e.TeamBoard.UpdateWorker(w.ID, func(ws *team.WorkerState) {
+		ws.PatchApplied = true
+	})
+	e.TeamBoard.Post("coordinator", "all", "system", fmt.Sprintf("已将 %s 的改动合回主工作区（快照 #%d）", w.Name, snapID))
+	return fmt.Sprintf("✓ 已将 %s 的 %d 个文件改动合回主工作区（快照 #%d，/undo %d 可一键回滚）：%s",
+		w.Name, len(w.ChangedFiles), snapID, snapID, strings.Join(w.ChangedFiles, ", ")), snapID, nil
+}
+
+// SpawnSubagents dispatches bounded concurrent read-only research tasks via the role coordinator.
+func (e *Engine) SpawnSubagents(ctx context.Context, prompts []string) ([]string, error) {
+	if len(prompts) == 0 {
+		return nil, nil
+	}
+	tasks := make([]team.SubagentTask, 0, len(prompts))
+	for i, pr := range prompts {
+		tasks = append(tasks, team.SubagentTask{
+			Name: fmt.Sprintf("explorer-%d", i+1),
+			Role: "explorer",
+			Task: pr,
+		})
+	}
+	results, err := e.DispatchSubagents(ctx, tasks)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(results))
+	for _, r := range results {
+		if r.Err != nil {
+			out = append(out, fmt.Sprintf("[%s error] %v", r.Name, r.Err))
+		} else {
+			out = append(out, r.Output)
+		}
+	}
+	return out, nil
+}
+
+func (e *Engine) NewAGUIMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, fmt.Sprintf(`{"status":"ok","service":"forge","synth_version":%q,"mode":%q}`, synth.Version, e.Cfg.Mode))
+	})
+	mux.Handle("/agui", synth.NewAGUIHandler(e.Agent))
+	return mux
+}

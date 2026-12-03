@@ -4,6 +4,48 @@
 
 ## [未发布]
 
+### 重大架构演进：基于 Mirelth-Synth v8.0 的 Go 单二进制旗舰版（v0.3.0）
+
+- **底座升级为 Mirelth-Synth v8.0**：仓库根目录切换为零 CGO 单二进制 Go 工程（`github.com/Mirelth/Mirelth-Forge`），直接消费已发布的 `github.com/Mirelth/Mirelth-Synth/v8/synth/pkg`；原 TypeScript/Node `v0.2.0` 版本归档至 `legacy-ts/`。
+- **零 CGO 全屏终端 TUI + 启动动画 + 首次环境引导 (`internal/tui`)**：
+  - 支持 24-bit TrueColor 熔炉像素 `F` Logo 启动动效与极简 Hero Banner，底部对齐显示模式/模型/思考强度/上下文预算状态栏。
+  - 无 API Key 启动交互 TUI 时不再闪退，自动弹出交互式环境配置引导向导（随时可用 `/setup`、`Ctrl+G` 或 `--setup` 呼出），一站式配置服务商、接口地址、API Key（`0600` 权限单独存 `~/.forge/credentials.json`，`config.json` 不落盘密钥）、模型、上下文长度（`/context`）与思考强度（`/thinking`）。
+  - 支持双端 Windows/Unix 原始控制台与窗口尺寸监听、CJK 宽字符精确折行与光标定位、Markdown/Diff 语法着色、思考过程折叠（`Ctrl+T`）、Plan/Build 快捷切换（`Ctrl+P`/`Shift+Tab`）、`/命令` 与 `@文件` 实时自动补全弹窗，以及彩色 Diff 授权审批框。保留 `--no-tui` 回退轻量行式 REPL。
+- **专业化 Subagent 与子代理团队 (`internal/team`)**：
+  - 内置 5 大角色（`explorer`、`architect`、`coder`、`reviewer`、`tester`）并支持加载 `~/.forge/agents/*.md` 与 `.forge/agents/*.md` 自定义角色（可按角色覆盖服务商、模型、思考强度与权限）。
+  - 写入型角色支持自动创建隔离 `git worktree` 并行开发，完成后捕获 Unified Diff 并在 `/team apply <成员>` 时先建快照再安全合回主工作区；升级 `spawn_agent` 工具并新增 `team_board` 工具。
+  - 新增 `/agents`、`/team`（别名 `/swarm`）四阶段协作流水线（规划 → 并行执行 → Reviewer 交叉审查 → 汇总交付）、`/team board` 共享任务与消息板、TUI 实时动态子代理进度面板，以及接通 Synth v8.0 原生 `NewDebate` 的 `/debate` 多代理正反辩论。
+- **多模态工具桥接、Agent Skills、配置化 Hooks 与网页搜索**：
+  - 打通 `--image` / `@shot.png` 到 Synth `NewMultimodalProvider`（`StreamMultimodal`）的端到端图片传递，新增 `analyze_image` 工具并在“图文 + `@代码`”混合场景自动桥接视觉分析结果进入完整 Agent 工具循环。
+  - 补齐 `web_search`（Brave / Bing / 免密钥 DuckDuckGo，全链路 SSRF 校验）、渐进披露 Agent Skills（`use_skill` + `/skills`），以及带 SHA-256 内容哈希信任门控的 `PreToolUse` / `PostToolUse` Hooks（`/hooks` + `/hooks-trust`）。
+  - 整合路径穿越防护、双语义 Shell 解析、跨平台进程树超时清理、全仓库 UTF-8 安全截断（`internal/textutil`）、SHA-256 信任门控的持久化权限与项目 MCP（完整桥接 tools/resources/prompts）、Ed25519 签名校验的 `wazero` WASM 插件沙箱，以及多语言常驻热启动 LSP（TS/JS、Python、Go、Rust）。
+- **非线性会话树 + 分支 Memory 隔离 + Git 影子快照 + AG-UI 服务端**：支持 `/tree`、`/fork`、`/checkout` 与 `/undo` 同步回退（原分支保留在 `undo-<id>`），底层 Synth SQLite Memory 按 `<treeID>:<branch>` 分支隔离；支持 `--serve-agui` 直接输出标准 AG-UI SSE HTTP 服务。
+- **发版与许可规范化**：新增 MIT + Apache-2.0 [`NOTICE`](NOTICE)，升级跨平台 6 目标零 CGO 静态交叉编译与 `SHA256SUMS.txt` 发布流水线。
+
+### 新增与优化（TS 第五轮收口，现归档于 `legacy-ts/`）
+
+- **跨平台安全派生子进程**：新增 `util/winspawn.ts`，Windows 上对 `.cmd`/`.bat` 显式走 `cmd.exe /d /v:off /s /c` 与严格参数转义，其余可执行文件直连 `shell: false`，消除 Node `DEP0190` 警告与元字符注入隐患。
+- **快照与锁时序对齐**：写前快照移入 `withPathLocks` 持锁区内执行，消除并行 `spawn_agent` 时快照与写锁之间的中间态竞态。
+- **非交互模式补齐**：`runOnce` 为子 agent 传入共享 `SnapshotStore`，并在模型/请求发生错误时以退出码 `1` 退出。
+- **会话级常驻 LSP**：`diagnostics` 按 `(cwd, 语言服务器)` 复用常驻客户端并通过 `textDocument/didChange` 增量刷新，消除每次调用冷启动开销，退出/闲置自动回收。
+- **模糊编辑防误改**：`findAllFuzzy` 检出所有忽略缩进的匹配，命中多处且未传 `replace_all=true` 时拒绝静默修改并列出上下文。
+- **上下文预算与推理协议**：token 预算计入工具定义（含 MCP）；`compactSession` 在自动触发时支持逐级收缩保留窗口并兜底裁剪超长工具输出；支持 OpenAI `reasoning_content`、Anthropic `thinking` / `signature` 回传、Gemini `thought` / `thoughtSignature` 保留以及 `FORGE_MAX_TOKENS` / `maxTokens` 配置。
+- **会话持久化防抖与校验**：新增 `SessionSaver` 合并流转期高频写盘并在回合结束/切换/退出时强制落盘；拒绝非法会话 ID 路径穿越。
+- **TUI 模块拆分与命名统一**：将 `tui.ts` 拆分为 `input.ts`、`confirm.ts`、`view.ts`、`slash.ts` 与主协调器并补充单元测试；统一包名与品牌拼写为 `mirelth-forge`。
+
+### 新增（工程与验证）
+
+- 将单体 `selftest.ts` 拆成轻量编排、共享 harness 与领域 suites；保留原有自检名称、顺序和平台条件分支。新增 Node 内置 `node:test` 标准测试入口与进程内覆盖率报告。
+- 新增隔离的 CLI / 协议 E2E：临时 `FORGE_HOME` 与工作目录、最小环境变量、回环端口 0 假模型服务，覆盖会话恢复、三种流式协议、工具调用与授权拒绝。
+- CI 全矩阵运行标准测试；Ubuntu / Node 24 安装 bubblewrap 实测 OS 沙箱并生成覆盖率。新增贡献指南、人工发布清单与仅手动触发的 release dry-run workflow。
+
+### 修复（第四轮：信任边界与快照数据安全）
+
+- **项目级 MCP 启动信任**：未信任的 `.forge/mcp.json` 在任何连接/spawn 前被过滤；`/mcp-trust` 显式确认后重连，信任按内容哈希记录，配置变更自动失效。
+- **只读诊断不再执行仓库二进制**：LSP 服务器只从显式 `PATH` 解析，避免 `diagnostics` 免授权执行仓库自带的 `node_modules/.bin`。
+- **授权与快照收口**：`apply_patch` 不再记忆成 `write:*`；`env`、`fd --exec`、`rg --pre`、`date --set` 等可写/可执行形式不再误判为免快照。
+- **ignored 文件可回滚**：git 快照为 `.env` 等 ignored 文件增加限量旁路拷贝和完整清单；恢复遵循不完整零删除、超限既有文件不删、依赖/构建目录永不删除，旧快照明确降级。ignored 符号链接不跟随复制或回写。
+
 ### 修复（第三轮：对抗复查后的残留问题）
 
 **命令判定重构（根因修复）**
